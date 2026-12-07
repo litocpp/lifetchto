@@ -933,7 +933,9 @@ auto ResourceContext::spawn(D work) -> rstd::Result<TaskControl, Rejected<D>> {
         return Err(Rejected<D> { Error::Closed(), f->take().unwrap().try_unwrap().unwrap() });
     }
     record->permit = Some(rstd::move(permit).unwrap());
-    state->task    = Some(scope_->runtime.spawn(run_task(state.clone())));
+    state->task    = Some(scope_->runtime.spawn_with([state = state.clone()]() mutable {
+        return run_task(rstd::move(state));
+    }));
     lock->entries.push(record.clone());
     start_release(record);
     return Ok(TaskControl(rstd::move(record)));
@@ -985,7 +987,9 @@ auto submit_operation(Arc<ScopeState>            parent,
         }
         record->permit    = Some(rstd::move(permit).unwrap());
         operation->record = Some(record.downgrade());
-        output->task      = Some(parent->runtime.spawn(run_operation(output.clone())));
+        output->task      = Some(parent->runtime.spawn_with([output = output.clone()]() mutable {
+            return run_operation(rstd::move(output));
+        }));
         f->entries.push(record.clone());
         start_release(record);
     }

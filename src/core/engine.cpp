@@ -174,7 +174,9 @@ void start_release(const Arc<ResourceRecord>& record) {
         if (f->started) return;
         f->started = true;
     }
-    auto task = record->runtime.spawn(release_resource(record.clone()));
+    auto task = record->runtime.spawn_with([record = record.clone()]() mutable {
+        return release_resource(rstd::move(record));
+    });
     {
         auto f       = record->flags.lock().unwrap();
         record->task = Some(rstd::move(task));
