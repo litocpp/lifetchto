@@ -163,6 +163,7 @@ struct ClientConfig {
     Duration              drain_timeout { Duration::from_secs(u64(1)) };
     Option<CookieBinding> cookies;
     Routing               routing;
+    Option<String>        persistent_cache_scope;
     auto                  validate() const -> Result<empty>;
     auto                  clone() const -> ClientConfig;
 };

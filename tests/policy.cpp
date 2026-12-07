@@ -1040,6 +1040,265 @@ TEST(HttpCache, NonStorableReplacementInvalidatesPreviouslyFreshEntry) {
     };
     runtime.block_on(run());
 }
+TEST(HttpCache, OnlyIfCachedAndOriginPreconditions) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto engine = lf::Engine::make(runtime.handle()).unwrap();
+        auto script = Script::make(Scenario {});
+        {
+            auto scenario = script->lock().unwrap();
+            for (auto status : array<u16, 4> { u16(200), u16(412), u16(412), u16(206) }) {
+                Reply reply;
+                reply.status = status;
+                reply.headers.add("Cache-Control"_str, "max-age=60"_str).unwrap();
+                scenario->replies.push(rstd::move(reply));
+            }
+        }
+        auto            cache = h::MemoryCache::make(engine.resources()).unwrap();
+        h::ClientConfig config;
+        config.policy.cache = h::CacheMode::Default;
+        config.cache        = Some(h::CacheBinding::Store(h::StoreBinding::Shared(cache.store())));
+        auto client =
+            h::Client::make(engine.handle(), binding(script.clone()), rstd::move(config)).unwrap();
+        struct RequestCase {
+            ref<str> name, value;
+            u16      status;
+        };
+        for (auto sample : array<RequestCase, 6> {
+                 RequestCase { "Cache-Control"_str, "only-if-cached"_str, u16(504) },
+                 RequestCase { "Cache-Control"_str, "max-age=60"_str, u16(200) },
+                 RequestCase { "Cache-Control"_str, "only-if-cached"_str, u16(200) },
+                 RequestCase { "If-Match"_str, "\"other\""_str, u16(412) },
+                 RequestCase {
+                     "If-Unmodified-Since"_str, "Sun, 06 Nov 1994 08:49:37 GMT"_str, u16(412) },
+                 RequestCase { "Range"_str, "bytes=0-3"_str, u16(206) } }) {
+            auto input = request();
+            input.parts.headers.add(sample.name, sample.value).unwrap();
+            auto transfer = client.execute(rstd::move(input)).unwrap();
+            auto response = (co_await transfer.output()).unwrap();
+            EXPECT_EQ(response.head.status.value(), sample.status);
+            while ((co_await response.body.next()).unwrap()) {
+            }
+            EXPECT_TRUE((co_await transfer.control().wait())->logical.result.is_ok());
+        }
+        EXPECT_EQ(script->lock().unwrap()->seen.len(), usize(4));
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+TEST(HttpCache, RevalidationUsesMatchingBodyAndRefreshedAge) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto engine = lf::Engine::make(runtime.handle()).unwrap();
+        auto script = Script::make(Scenario {});
+        {
+            struct ResponseCase {
+                u16      status;
+                ref<str> tag, age, body, control;
+            };
+            auto scenario = script->lock().unwrap();
+            for (auto sample : array<ResponseCase, 4> {
+                     ResponseCase { u16(200), "\"old\""_str, "120"_str, "old"_str, "no-cache"_str },
+                     ResponseCase { u16(304), "\"new\""_str, "0"_str, ""_str, "max-age=600"_str },
+                     ResponseCase { u16(200), "\"new\""_str, "90"_str, "new"_str, "no-cache"_str },
+                     ResponseCase {
+                         u16(304), "\"new\""_str, "2"_str, ""_str, "max-age=600"_str } }) {
+                Reply reply;
+                reply.status = sample.status;
+                reply.data   = Bytes::copy_from_slice(sample.body.as_bytes());
+                reply.headers.add("ETag"_str, sample.tag).unwrap();
+                reply.headers.add("Age"_str, sample.age).unwrap();
+                reply.headers.add("Cache-Control"_str, sample.control).unwrap();
+                reply.headers.add("Last-Modified"_str, "Sun, 06 Nov 1994 08:49:37 GMT"_str)
+                    .unwrap();
+                scenario->replies.push(rstd::move(reply));
+            }
+        }
+        auto            cache = h::MemoryCache::make(engine.resources()).unwrap();
+        h::ClientConfig config;
+        config.policy.cache = h::CacheMode::Default;
+        config.cache        = Some(h::CacheBinding::Store(h::StoreBinding::Shared(cache.store())));
+        auto client =
+            h::Client::make(engine.handle(), binding(script.clone()), rstd::move(config)).unwrap();
+        for (int i = 0; i < 4; ++i) {
+            auto transfer = client.execute(request()).unwrap();
+            auto response = (co_await transfer.output()).unwrap();
+            EXPECT_EQ(response.head.status.value(), u16(200));
+            auto part = (co_await response.body.next()).unwrap().unwrap();
+            EXPECT_EQ(part.as_slice(), (i == 0 ? "old"_str : "new"_str).as_bytes());
+            EXPECT_TRUE((co_await response.body.next()).unwrap().is_none());
+            EXPECT_TRUE((co_await transfer.control().wait())->logical.result.is_ok());
+            EXPECT_EQ(response.cache.from_cache(), i >= 2);
+            if (i == 2) {
+                EXPECT_EQ(response.cache.validation, h::CacheValidation::Confirmed);
+                EXPECT_TRUE(**lihttpto::response_age(response.head.headers) < u64(30));
+            }
+        }
+        {
+            auto scenario = script->lock().unwrap();
+            EXPECT_EQ(scenario->seen.len(), usize(4));
+            if (scenario->seen.len() == usize(4)) {
+                EXPECT_TRUE(scenario->seen[usize(1)].parts.headers.contains("If-None-Match"_str));
+                EXPECT_TRUE(
+                    scenario->seen[usize(1)].parts.headers.contains("If-Modified-Since"_str));
+                EXPECT_FALSE(scenario->seen[usize(2)].parts.headers.contains("If-None-Match"_str));
+                EXPECT_TRUE(scenario->seen[usize(3)].parts.headers.contains("If-None-Match"_str));
+            }
+        }
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+TEST(HttpCache, CachedRedirectsUseCurrentCrossOriginPolicyAndStripHeaders) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto engine = lf::Engine::make(runtime.handle()).unwrap();
+        auto script = Script::make(Scenario {});
+        {
+            auto scenario = script->lock().unwrap();
+            auto redirect = redirection(u16(302), "http://cdn.test/cover"_str);
+            redirect.headers.add("Cache-Control"_str, "max-age=600"_str).unwrap();
+            scenario->replies.push(rstd::move(redirect));
+            for (int i = 0; i < 2; ++i) {
+                Reply reply;
+                reply.headers.add("Cache-Control"_str, "no-store"_str).unwrap();
+                scenario->replies.push(rstd::move(reply));
+            }
+        }
+        auto            cache = h::MemoryCache::make(engine.resources()).unwrap();
+        h::ClientConfig config;
+        config.policy.cache                        = h::CacheMode::Default;
+        config.policy.redirect                     = Some(h::RedirectPolicy {});
+        config.policy.redirect->allow_cross_origin = true;
+        config.policy.redirect->remove_on_cross_origin.push("X-CDN-Token"_Str);
+        config.cache    = Some(h::CacheBinding::Store(h::StoreBinding::Shared(cache.store())));
+        auto restricted = config.policy.clone();
+        restricted.redirect->allow_cross_origin = false;
+        auto client =
+            h::Client::make(engine.handle(), binding(script.clone()), rstd::move(config)).unwrap();
+        for (int i = 0; i < 2; ++i) {
+            auto input = request();
+            input.parts.headers.add("X-CDN-Token"_str, "local"_str).unwrap();
+            h::ExecutionObserver observer;
+            h::ExecuteOptions    options;
+            options.report = Some(observer.clone());
+            auto transfer  = client.execute(rstd::move(input), rstd::move(options)).unwrap();
+            EXPECT_EQ((co_await finish(transfer)).unwrap().as_slice(), "payload"_str.as_bytes());
+            EXPECT_EQ((co_await observer.wait()).unwrap().facts.redirects, usize(1));
+        }
+        h::ExecuteOptions options;
+        options.policy = Some(rstd::move(restricted));
+        auto forbidden = client.execute(request(), rstd::move(options)).unwrap();
+        EXPECT_TRUE((co_await finish(forbidden)).unwrap_err().is_Redirect());
+        {
+            auto scenario = script->lock().unwrap();
+            EXPECT_EQ(scenario->seen.len(), usize(3));
+            if (scenario->seen.len() == usize(3)) {
+                EXPECT_TRUE(scenario->seen[usize()].parts.headers.contains("x-cdn-token"_str));
+                for (auto index : array<usize, 2> { usize(1), usize(2) }) {
+                    EXPECT_EQ(scenario->seen[index].parts.url.as_ref(),
+                              "http://cdn.test/cover"_str);
+                    EXPECT_FALSE(scenario->seen[index].parts.headers.contains("x-cdn-token"_str));
+                }
+            }
+        }
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+TEST(HttpCache, CachedRedirectLoopsHonorTheHopBudget) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto engine = lf::Engine::make(runtime.handle()).unwrap();
+        auto script = Script::make(Scenario {});
+        {
+            auto scenario = script->lock().unwrap();
+            for (auto target : array<ref<str>, 2> { "/b"_str, "/a"_str }) {
+                auto redirect = redirection(u16(301), target);
+                redirect.headers.add("Cache-Control"_str, "max-age=600"_str).unwrap();
+                scenario->replies.push(rstd::move(redirect));
+            }
+        }
+        auto            cache = h::MemoryCache::make(engine.resources()).unwrap();
+        h::ClientConfig config;
+        config.policy.cache = h::CacheMode::Default;
+        config.cache        = Some(h::CacheBinding::Store(h::StoreBinding::Shared(cache.store())));
+        auto client =
+            h::Client::make(engine.handle(), binding(script.clone()), rstd::move(config)).unwrap();
+        for (auto url :
+             array<ref<str>, 2> { "http://example.test/a"_str, "http://example.test/b"_str }) {
+            auto transfer = client.execute(request(url)).unwrap();
+            EXPECT_TRUE((co_await finish(transfer)).is_ok());
+        }
+        for (auto budget : array<usize, 2> { usize(0), usize(5) }) {
+            h::ExecutionPolicy policy;
+            policy.cache              = h::CacheMode::OnlyIfCached;
+            policy.redirect           = Some(h::RedirectPolicy {});
+            policy.redirect->max_hops = budget;
+            h::ExecuteOptions options;
+            options.policy = Some(rstd::move(policy));
+            auto transfer =
+                client.execute(request("http://example.test/a"_str), rstd::move(options)).unwrap();
+            EXPECT_TRUE((co_await finish(transfer)).unwrap_err().is_Redirect());
+        }
+        EXPECT_EQ(script->lock().unwrap()->seen.len(), usize(2));
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+TEST(HttpCache, StoresOnlyEndToEndResponseFields) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto  engine = lf::Engine::make(runtime.handle()).unwrap();
+        auto  script = Script::make(Scenario {});
+        Reply reply;
+        reply.headers.add("Cache-Control"_str, "max-age=600"_str).unwrap();
+        reply.headers.add("Connection"_str, "Keep-Alive, X-Hop"_str).unwrap();
+        reply.headers.add("Keep-Alive"_str, "timeout=5"_str).unwrap();
+        reply.headers.add("X-Hop"_str, "peer-only"_str).unwrap();
+        reply.headers.add("Transfer-Encoding"_str, "chunked"_str).unwrap();
+        reply.headers.add("Proxy-Authentication-Info"_str, "private"_str).unwrap();
+        reply.headers.add("Content-Encoding"_str, "gzip"_str).unwrap();
+        reply.headers.add("X-End-To-End"_str, "kept"_str).unwrap();
+        script->lock().unwrap()->replies.push(rstd::move(reply));
+        auto            cache = h::MemoryCache::make(engine.resources()).unwrap();
+        h::ClientConfig config;
+        config.policy.cache = h::CacheMode::Default;
+        config.cache        = Some(h::CacheBinding::Store(h::StoreBinding::Shared(cache.store())));
+        auto client =
+            h::Client::make(engine.handle(), binding(script.clone()), rstd::move(config)).unwrap();
+        for (int i = 0; i < 2; ++i) {
+            auto  transfer = client.execute(request()).unwrap();
+            auto  response = (co_await transfer.output()).unwrap();
+            auto& headers  = response.head.headers;
+            for (auto name : array<ref<str>, 5> { "Connection"_str,
+                                                  "X-Hop"_str,
+                                                  "Keep-Alive"_str,
+                                                  "Transfer-Encoding"_str,
+                                                  "Proxy-Authentication-Info"_str })
+                EXPECT_EQ(headers.contains(name), i == 0);
+            EXPECT_EQ(*lihttpto::header_text(headers, "Content-Encoding"_str), "gzip"_str);
+            EXPECT_EQ(*lihttpto::header_text(headers, "X-End-To-End"_str), "kept"_str);
+            EXPECT_EQ((co_await response.body.next()).unwrap()->as_slice(),
+                      "payload"_str.as_bytes());
+            EXPECT_TRUE((co_await response.body.next()).unwrap().is_none());
+            EXPECT_TRUE((co_await transfer.control().wait())->logical.result.is_ok());
+        }
+        EXPECT_EQ(script->lock().unwrap()->seen.len(), usize(1));
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
 namespace
 {
 struct ContextDriver {

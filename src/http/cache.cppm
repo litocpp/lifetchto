@@ -14,8 +14,10 @@ struct CacheKey {
     String     method;
     String     partition;
     CacheScope scope;
+    Option<String> persistent_scope;
     auto       clone() const -> CacheKey {
-        return { target.clone(), method.clone(), partition.clone(), scope.clone() };
+        return { target.clone(), method.clone(), partition.clone(), scope.clone(),
+                 persistent_scope.clone() };
     }
     auto matches(const CacheKey& other) const -> bool {
         return target == other.target && method == other.method && partition == other.partition &&
@@ -26,6 +28,7 @@ struct CacheTarget {
     String     target;
     String     partition;
     CacheScope scope;
+    Option<String> persistent_scope;
 };
 struct CacheMetadata {
     lihttpto::RequestParts request;

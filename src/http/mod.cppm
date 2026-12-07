@@ -6,5 +6,6 @@ export import :request;
 export import :response;
 export import :backend;
 export import :cache;
+export import :disk_cache;
 export import :client;
 export import :tunnel;
