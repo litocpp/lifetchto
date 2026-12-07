@@ -10,6 +10,15 @@ struct DiskCacheOptions {
     usize max_metadata { 256 * 1024 };
 };
 
+struct DiskCacheUsage {
+    usize maximum_bytes;
+    u64   published_bytes; // Response bodies and their metadata.
+    u64   pending_bytes;
+    u64   retired_bytes; // Files pinned by snapshots or waiting for cleanup after an I/O failure.
+
+    auto total_bytes() const -> u64 { return published_bytes + pending_bytes + retired_bytes; }
+};
+
 struct DiskCacheState;
 class DiskCache {
     Arc<DiskCacheState> state_;
@@ -30,6 +39,12 @@ public:
     auto        begin_write(CacheWriteSpec, TransferContext) const -> coro<Result<CacheWriter>>;
     auto update(u64, u64, CacheMetadata, TransferContext) const -> coro<Result<CommitResult>>;
     auto invalidate(CacheTarget, TransferContext) const -> coro<Result<empty>>;
+    auto usage() const -> coro<Result<DiskCacheUsage>>;
+    // Existing snapshots remain readable. Cache operations reclaim released snapshot files.
+    auto clear() const -> coro<Result<empty>>;
+    // Active snapshots can temporarily keep usage above the limit. Zero disables reads and writes.
+    // The caller supplies the limit again when reopening.
+    auto set_maximum(usize bytes) const -> coro<Result<empty>>;
     void request_close() const;
     auto close() const -> coro<Result<empty>>;
 };

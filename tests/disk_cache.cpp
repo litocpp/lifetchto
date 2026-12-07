@@ -13,8 +13,9 @@ using rstd::path::PathBuf;
 namespace
 {
 struct Session {
-    Engine       engine;
-    http::Client client;
+    Engine          engine;
+    http::Client    client;
+    http::DiskCache cache;
 
     auto close() -> coro<empty> {
         EXPECT_TRUE((co_await client.close()).is_ok());
@@ -23,8 +24,10 @@ struct Session {
     }
 };
 
-auto open_session(RuntimeHandle runtime, PathBuf directory, http::DiskCacheOptions limits = {})
-    -> coro<Session> {
+auto open_session(RuntimeHandle          runtime,
+                  PathBuf                directory,
+                  http::DiskCacheOptions limits  = {},
+                  http::StoreFailure     failure = http::StoreFailure::Bypass) -> coro<Session> {
     auto engine = Engine::make(runtime.clone()).unwrap();
     auto native = http::NativeBackend::make(engine.resources()).unwrap();
     auto cache =
@@ -34,11 +37,12 @@ auto open_session(RuntimeHandle runtime, PathBuf directory, http::DiskCacheOptio
     config.cache        = Some(http::CacheBinding::Store(http::StoreBinding::Owned(cache.store())));
     config.persistent_cache_scope = Some("disk-cache-test"_Str);
     config.total_timeout          = Some(Duration::from_secs(u64(5)));
+    config.store_failure          = failure;
     auto client = http::Client::make(engine.handle(),
                                      http::BackendBinding::Owned(native.backend()),
                                      rstd::move(config))
                       .unwrap();
-    co_return Session { rstd::move(engine), rstd::move(client) };
+    co_return Session { rstd::move(engine), rstd::move(client), rstd::move(cache) };
 }
 
 auto get(http::Client& client,
@@ -124,22 +128,23 @@ auto key(ref<str> url) -> http::CacheKey {
     return { String::make(url), "GET"_Str, {}, { {}, {} }, Some("direct-store"_Str) };
 }
 
-auto begin(http::DiskCache& store, const http::CacheKey& key, TransferContext& context)
-    -> coro<http::CacheWriter> {
-    auto generation = (co_await store.lookup(key.clone(), context.clone())).unwrap().generation;
+auto write_spec(const http::CacheKey& key, u64 generation) -> http::CacheWriteSpec {
     lihttpto::RequestParts request { lihttpto::Url::parse_http(key.target.as_str()).unwrap(),
                                      lihttpto::Method::parse("GET"_str).unwrap(),
                                      {} };
     lihttpto::ResponseHead head { lihttpto::StatusCode::make(u16(200)).unwrap(), {}, {}, {} };
     head.headers.add("Cache-Control"_str, "max-age=60"_str).unwrap();
     auto policy = lihttpto::CachePolicy::make(head.headers, http::cache_now(), http::cache_now());
-    co_return (co_await store.begin_write(
-                   { key.clone(),
-                     generation,
-                     { rstd::move(request), rstd::move(head), {}, rstd::move(policy), {} },
-                     {} },
-                   context.clone()))
-        .unwrap();
+    return { key.clone(),
+             generation,
+             { rstd::move(request), rstd::move(head), {}, rstd::move(policy), {} },
+             {} };
+}
+
+auto begin(http::DiskCache& store, const http::CacheKey& key, TransferContext& context)
+    -> coro<http::CacheWriter> {
+    auto generation = (co_await store.lookup(key.clone(), context.clone())).unwrap().generation;
+    co_return (co_await store.begin_write(write_spec(key, generation), context.clone())).unwrap();
 }
 } // namespace
 
@@ -349,6 +354,285 @@ TEST(HttpDiskCache, EvictsUnpinnedEntriesWithinItsBudget) {
             (co_await store.lookup(alpha.clone(), context.clone())).unwrap().candidates.is_empty());
         EXPECT_EQ((co_await store.lookup(beta.clone(), context.clone())).unwrap().candidates.len(),
                   usize(1));
+        EXPECT_TRUE((co_await store.close()).is_ok());
+        (void)co_await transfer.control().close();
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, ClearSeparatesPublishedPendingAndPinnedBytes) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = rstd::fs::TempDir::make("lifetchto-disk-clear-test"_str).unwrap();
+        auto engine  = Engine::make(runtime.handle()).unwrap();
+        auto transfer =
+            engine.submit(PreparedOperation<TransferContext>::make(ContextDriver {})).unwrap();
+        auto context = (co_await transfer.output()).unwrap();
+        auto store =
+            (co_await http::DiskCache::open(runtime.handle(), PathBuf::from(scratch.path())))
+                .unwrap();
+        auto alpha = key("https://example.test/alpha"_str);
+        auto beta  = key("https://example.test/beta"_str);
+        auto body  = Bytes::copy_from_slice("old body"_str.as_bytes());
+        auto a     = co_await begin(store, alpha, context);
+        EXPECT_TRUE((co_await a.write(body.clone(), context.clone())).is_ok());
+        EXPECT_EQ((co_await a.commit({}, context.clone())).unwrap(), http::CommitResult::Published);
+
+        {
+            auto  saved = (co_await store.lookup(alpha.clone(), context.clone())).unwrap();
+            auto& entry = saved.candidates[usize()];
+            auto  stale = write_spec(beta, saved.generation);
+            auto  b     = co_await begin(store, beta, context);
+            EXPECT_TRUE((co_await b.write(body.clone(), context.clone())).is_ok());
+            auto before = (co_await store.usage()).unwrap();
+            EXPECT_GT(before.published_bytes, u64(body.len().to_primitive()));
+            EXPECT_EQ(before.pending_bytes, u64(body.len().to_primitive()));
+            EXPECT_EQ(before.retired_bytes, u64());
+
+            EXPECT_TRUE((co_await store.clear()).is_ok());
+            auto after = (co_await store.usage()).unwrap();
+            EXPECT_EQ(after.published_bytes, u64());
+            EXPECT_EQ(after.pending_bytes, u64());
+            EXPECT_EQ(after.retired_bytes, u64(body.len().to_primitive()));
+            EXPECT_EQ(after.total_bytes(), after.retired_bytes);
+            EXPECT_TRUE((co_await store.lookup(alpha.clone(), context.clone()))
+                            .unwrap()
+                            .candidates.is_empty());
+            EXPECT_EQ((co_await store.update(
+                           entry.id(), saved.generation, entry.metadata().clone(), context.clone()))
+                          .unwrap(),
+                      http::CommitResult::Conflict);
+            EXPECT_TRUE((co_await b.write(body.clone(), context.clone())).is_ok());
+            EXPECT_EQ((co_await b.commit({}, context.clone())).unwrap(),
+                      http::CommitResult::Conflict);
+            auto late = (co_await store.begin_write(rstd::move(stale), context.clone())).unwrap();
+            EXPECT_TRUE((co_await late.write(body.clone(), context.clone())).is_ok());
+            EXPECT_EQ((co_await late.commit({}, context.clone())).unwrap(),
+                      http::CommitResult::Conflict);
+            auto response = (co_await entry.open(context.clone())).unwrap();
+            EXPECT_EQ((co_await response.next()).unwrap().unwrap().as_slice(), body.as_slice());
+            EXPECT_TRUE((co_await response.next()).unwrap().is_none());
+            EXPECT_TRUE((co_await response.close()).is_ok());
+        }
+        EXPECT_EQ((co_await store.usage()).unwrap().total_bytes(), u64());
+
+        auto fresh = co_await begin(store, beta, context);
+        EXPECT_TRUE((co_await fresh.write(body.clone(), context.clone())).is_ok());
+        EXPECT_EQ((co_await fresh.commit({}, context.clone())).unwrap(),
+                  http::CommitResult::Published);
+        auto clearing = store.clear();
+        store.request_close();
+        EXPECT_TRUE((co_await rstd::move(clearing)).unwrap_err().is_Closed());
+        EXPECT_TRUE((co_await store.usage()).unwrap_err().is_Closed());
+        EXPECT_TRUE((co_await store.set_maximum(usize())).unwrap_err().is_Closed());
+        EXPECT_TRUE((co_await store.close()).is_ok());
+        auto reopened =
+            (co_await http::DiskCache::open(runtime.handle(), PathBuf::from(scratch.path())))
+                .unwrap();
+        EXPECT_EQ(
+            (co_await reopened.lookup(beta.clone(), context.clone())).unwrap().candidates.len(),
+            usize(1));
+        EXPECT_TRUE((co_await reopened.lookup(alpha.clone(), context.clone()))
+                        .unwrap()
+                        .candidates.is_empty());
+        EXPECT_TRUE((co_await reopened.close()).is_ok());
+        (void)co_await transfer.control().close();
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, ShrinkDiscardsOversizedWritesAndDefersOnlyPinnedBytes) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = rstd::fs::TempDir::make("lifetchto-disk-resize-test"_str).unwrap();
+        auto engine  = Engine::make(runtime.handle()).unwrap();
+        auto transfer =
+            engine.submit(PreparedOperation<TransferContext>::make(ContextDriver {})).unwrap();
+        auto context = (co_await transfer.output()).unwrap();
+        auto store =
+            (co_await http::DiskCache::open(runtime.handle(), PathBuf::from(scratch.path())))
+                .unwrap();
+        auto alpha = key("https://example.test/alpha"_str);
+        auto beta  = key("https://example.test/beta"_str);
+        auto tiny  = Bytes::copy_from_slice("keep"_str.as_bytes());
+        auto a     = co_await begin(store, alpha, context);
+        EXPECT_TRUE((co_await a.write(tiny.clone(), context.clone())).is_ok());
+        EXPECT_EQ((co_await a.commit({}, context.clone())).unwrap(), http::CommitResult::Published);
+        auto    published = (co_await store.usage()).unwrap().published_bytes;
+        auto    b         = co_await begin(store, beta, context);
+        auto    late      = co_await begin(store, beta, context);
+        Vec<u8> buffer;
+        buffer.resize(usize(published.to_primitive()) + usize(1), u8(42));
+        auto oversized = Bytes::from_vec(rstd::move(buffer));
+        EXPECT_TRUE((co_await b.write(oversized.clone(), context.clone())).is_ok());
+        auto keep = usize(published.to_primitive());
+        EXPECT_TRUE((co_await store.set_maximum(keep)).is_ok());
+        auto reduced = (co_await store.usage()).unwrap();
+        EXPECT_EQ(reduced.maximum_bytes, keep);
+        EXPECT_EQ(reduced.published_bytes, published);
+        EXPECT_EQ(reduced.pending_bytes, u64());
+        EXPECT_TRUE((co_await b.write(tiny.clone(), context.clone())).is_ok());
+        EXPECT_EQ((co_await b.commit({}, context.clone())).unwrap(), http::CommitResult::Conflict);
+        EXPECT_TRUE((co_await late.write(oversized.clone(), context.clone())).is_ok());
+        EXPECT_EQ((co_await late.commit({}, context.clone())).unwrap(),
+                  http::CommitResult::Conflict);
+        auto next = co_await begin(store, beta, context);
+        EXPECT_TRUE((co_await next.write(rstd::move(oversized), context.clone()))
+                        .unwrap_err()
+                        .is_TooLarge());
+        EXPECT_TRUE((co_await next.abort()).is_ok());
+
+        {
+            auto pinned = (co_await store.lookup(alpha.clone(), context.clone())).unwrap();
+            EXPECT_TRUE((co_await store.set_maximum(usize(1))).is_ok());
+            EXPECT_EQ((co_await store.usage()).unwrap().total_bytes(), published);
+            auto response = (co_await pinned.candidates[usize()].open(context.clone())).unwrap();
+            EXPECT_EQ((co_await response.next()).unwrap().unwrap().as_slice(), tiny.as_slice());
+            EXPECT_TRUE((co_await response.next()).unwrap().is_none());
+            EXPECT_TRUE((co_await response.close()).is_ok());
+        }
+        EXPECT_EQ((co_await store.usage()).unwrap().total_bytes(), u64());
+        EXPECT_TRUE((co_await store.close()).is_ok());
+        (void)co_await transfer.control().close();
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, ZeroCapacityBypassesTheStoreWithStrictFailurePolicy) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto  scratch  = rstd::fs::TempDir::make("lifetchto-disk-disabled-test"_str).unwrap();
+        auto  listener = TcpListener::bind(SocketAddr::ipv4_loopback(u16())).unwrap();
+        auto  port     = listener.local_addr().unwrap().port();
+        auto  shutdown = liserveto::Shutdown::make().unwrap();
+        Calls calls;
+        auto  endpoint = liserveto::Endpoint::make([&calls](liserveto::Request request) {
+            return respond(rstd::move(request), calls);
+        });
+        auto  server   = runtime.handle().spawn(
+            liserveto::serve(rstd::move(listener),
+                             Arc<liserveto::Endpoint>::make(rstd::move(endpoint)),
+                             shutdown.clone()));
+        auto session = co_await open_session(runtime.handle(),
+                                             PathBuf::from(scratch.path()),
+                                             { .max_bytes = usize() },
+                                             http::StoreFailure::Fail);
+        struct Case {
+            usize limit;
+            bool  hit;
+        };
+        for (auto test : array<Case, 4> { Case { usize(), false },
+                                          Case { usize(4096), false },
+                                          Case { usize(4096), true },
+                                          Case { usize(), false } }) {
+            EXPECT_TRUE((co_await session.cache.set_maximum(test.limit)).is_ok());
+            auto [value, report] = co_await get(session.client, port, "/fresh"_str);
+            EXPECT_EQ(value.as_str(), "fresh"_str);
+            EXPECT_EQ(report.from_cache(), test.hit);
+        }
+        EXPECT_EQ(calls.fresh, usize(3));
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+        co_await session.close();
+        auto reopened = co_await open_session(runtime.handle(), PathBuf::from(scratch.path()));
+        auto [value, report] = co_await get(reopened.client, port, "/fresh"_str);
+        EXPECT_EQ(value.as_str(), "fresh"_str);
+        EXPECT_FALSE(report.from_cache());
+        co_await reopened.close();
+        (void)shutdown.request_stop();
+        EXPECT_TRUE((co_await rstd::move(server)).unwrap().is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, ClearingDuringOriginResponseKeepsStrictTransfersReadable) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch  = rstd::fs::TempDir::make("lifetchto-disk-clear-origin-test"_str).unwrap();
+        auto listener = TcpListener::bind(SocketAddr::ipv4_loopback(u16())).unwrap();
+        auto port     = listener.local_addr().unwrap().port();
+        auto shutdown = liserveto::Shutdown::make().unwrap();
+        auto session  = co_await open_session(
+            runtime.handle(), PathBuf::from(scratch.path()), {}, http::StoreFailure::Fail);
+        Calls calls;
+        bool  clear_before_reply {};
+        auto  endpoint = liserveto::Endpoint::make(
+            [&](liserveto::Request request) -> coro<liserveto::ResponseResult> {
+                if (clear_before_reply) EXPECT_TRUE((co_await session.cache.clear()).is_ok());
+                co_return co_await respond(rstd::move(request), calls);
+            });
+        auto server = runtime.handle().spawn(
+            liserveto::serve(rstd::move(listener),
+                             Arc<liserveto::Endpoint>::make(rstd::move(endpoint)),
+                             shutdown.clone()));
+
+        auto [first, miss] = co_await get(session.client, port, "/unchanged"_str);
+        EXPECT_EQ(first.as_str(), "validated body"_str);
+        EXPECT_FALSE(miss.from_cache());
+        clear_before_reply           = true;
+        auto [validated, validation] = co_await get(session.client, port, "/unchanged"_str);
+        EXPECT_EQ(validated.as_str(), "validated body"_str);
+        EXPECT_TRUE(validation.from_cache());
+        EXPECT_EQ(validation.validation, http::CacheValidation::Confirmed);
+        EXPECT_EQ(calls.conditional, usize(1));
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+
+        auto [fresh, late_write] = co_await get(session.client, port, "/fresh"_str);
+        EXPECT_EQ(fresh.as_str(), "fresh"_str);
+        EXPECT_FALSE(late_write.from_cache());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+        clear_before_reply     = false;
+        auto [uncached, after] = co_await get(session.client, port, "/unchanged"_str);
+        EXPECT_EQ(uncached.as_str(), "validated body"_str);
+        EXPECT_FALSE(after.from_cache());
+        EXPECT_EQ(calls.conditional, usize(1));
+
+        co_await session.close();
+        (void)shutdown.request_stop();
+        EXPECT_TRUE((co_await rstd::move(server)).unwrap().is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, ClearReturnsRemovalFailureAndRetainsUsageUntilRetry) {
+    namespace fs = rstd::fs;
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = fs::TempDir::make("lifetchto-disk-cleanup-error-test"_str).unwrap();
+        auto engine  = Engine::make(runtime.handle()).unwrap();
+        auto transfer =
+            engine.submit(PreparedOperation<TransferContext>::make(ContextDriver {})).unwrap();
+        auto context   = (co_await transfer.output()).unwrap();
+        auto directory = PathBuf::from(scratch.path());
+        auto store = (co_await http::DiskCache::open(runtime.handle(), directory.clone())).unwrap();
+        auto entry = key("https://example.test/cache"_str);
+        auto writer = co_await begin(store, entry, context);
+        auto data   = Bytes::copy_from_slice("body"_str.as_bytes());
+        EXPECT_TRUE((co_await writer.write(data.clone(), context.clone())).is_ok());
+
+        auto staged = directory.join("part-1"_str);
+        auto saved  = directory.join("saved"_str);
+        EXPECT_TRUE(fs::rename(staged.as_path(), saved.as_path()).is_ok());
+        EXPECT_TRUE(fs::create_dir(staged.as_path()).is_ok());
+        EXPECT_TRUE((co_await store.clear()).unwrap_err().is_Extension());
+        auto usage = (co_await store.usage()).unwrap();
+        EXPECT_EQ(usage.published_bytes, u64());
+        EXPECT_EQ(usage.pending_bytes, u64());
+        EXPECT_EQ(usage.retired_bytes, u64(data.len().to_primitive()));
+        EXPECT_EQ(usage.total_bytes(), usage.retired_bytes);
+        EXPECT_EQ((co_await writer.commit({}, context.clone())).unwrap(),
+                  http::CommitResult::Conflict);
+        EXPECT_TRUE(fs::remove_dir(staged.as_path()).is_ok());
+        EXPECT_TRUE(fs::rename(saved.as_path(), staged.as_path()).is_ok());
+        EXPECT_TRUE((co_await store.clear()).is_ok());
+        EXPECT_EQ((co_await store.usage()).unwrap().total_bytes(), u64());
         EXPECT_TRUE((co_await store.close()).is_ok());
         (void)co_await transfer.control().close();
         EXPECT_TRUE((co_await engine.close()).is_ok());

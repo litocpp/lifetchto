@@ -607,7 +607,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
     Option<u64>              replacing;
     Option<CachedHop>        cached_hop;
     u64                      generation {};
-    bool                     have_generation {}, eligible {}, recover_cache {}, reached_network {};
+    bool                     cache_writable {}, eligible {}, recover_cache {}, reached_network {};
     auto                     follow_redirect = [&](Redirect next) -> coro<empty> {
         visited.push(String::make(request.parts.url.as_ref()));
         request.parts.url = rstd::move(next.target);
@@ -724,12 +724,12 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                   state->policy.cache != CacheMode::Bypass &&
                                   (! client->config.persistent_cache_scope || key.persistent_scope);
             const bool only_cached = store_enabled && request_cache.only_if_cached;
-            eligible   = store_enabled &&
-                         caching_request(request.parts, request.body.metadata(), request_cache);
-            cached     = None();
-            replacing  = None();
-            generation = u64();
-            have_generation = false;
+            eligible       = store_enabled &&
+                             caching_request(request.parts, request.body.metadata(), request_cache);
+            cached         = None();
+            replacing      = None();
+            generation     = u64();
+            cache_writable = false;
             if (eligible) {
                 auto lookup = co_await (*store)->lookup(key.clone(), context.clone());
                 if (lookup.is_err()) {
@@ -737,8 +737,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                         co_return ProtocolCompletion { Err(rstd::move(lookup).unwrap_err()),
                                                        RemoteOutcome::NotApplicable };
                 } else {
-                    generation      = lookup->generation;
-                    have_generation = true;
+                    generation     = lookup->generation;
+                    cache_writable = lookup->writable;
                     if (! recover_cache) {
                         for (const auto& entry : lookup->candidates) {
                             const auto& metadata = entry.metadata();
@@ -995,7 +995,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             }
         }
         Option<Arc<TapState>> cache_tap;
-        if (eligible && have_generation) {
+        if (eligible && cache_writable) {
             const auto& received_headers = message.head.headers;
             auto        headers          = lihttpto::cache_response_headers(received_headers);
             const bool  no_store         = ! headers.contains("cache-control"_str) &&

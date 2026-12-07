@@ -74,6 +74,8 @@ public:
 struct CacheLookup {
     u64             generation;
     Vec<CacheEntry> candidates;
+    // A store can deliberately decline writes without failing the request.
+    bool writable { true };
 };
 struct CacheWriteSpec {
     CacheKey      key;

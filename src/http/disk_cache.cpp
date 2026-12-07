@@ -66,6 +66,10 @@ auto file_number(ref<str> name, ref<str> prefix) -> Option<u64> {
     return number;
 }
 
+auto capacity_failure(const Error& error) -> bool {
+    return error.is_Capacity() || error.is_TooLarge();
+}
+
 struct Entry {
     disk_format::Record value;
     u64                 sidecar_bytes;
@@ -75,16 +79,24 @@ struct Entry {
     Arc<empty>          pins { Arc<empty>::make() };
 };
 
+enum class WriteState
+{
+    Active,
+    Aborted,
+    Discarded
+};
+
 struct Pending {
-    CacheWriteSpec    spec;
-    String            key;
-    fs::File          file;
-    Arc<Atomic<bool>> aborted;
-    u64               length {};
-    u64               checksum { initial_checksum };
+    CacheWriteSpec          spec;
+    String                  key;
+    fs::File                file;
+    Arc<Atomic<WriteState>> state;
+    u64                     length {};
+    u64                     checksum { initial_checksum };
 };
 
 struct Retired {
+    ref<str>    prefix;
     u64         file;
     u64         length;
     Weak<empty> pins;
@@ -98,7 +110,8 @@ struct DiskIndex {
     HashMap<String, Vec<u64>> groups;
     HashMap<u64, Pending>     pending;
     Vec<Retired>              retired;
-    u64                       total {}, clock {}, latest_invalidation {}, next_id { 1 };
+    u64 total {}, clock {}, latest_invalidation {}, latest_clear {}, latest_shrink {},
+        next_id { 1 };
 
     auto path(ref<str> kind, u64 id) const -> PathBuf {
         return directory.join(rstd::format("{}{}", kind, id).as_str());
@@ -116,61 +129,86 @@ struct DiskIndex {
         entries.insert(id, rstd::move(entry));
     }
 
-    void clean_retired() {
+    auto clean_retired() -> Result<empty> {
+        Vec<Error> errors;
         for (usize index; index < retired.len();) {
-            const auto& body = retired[index];
-            if (! body.pins.expired() || erase_file(path("body-"_str, body.file)).is_err()) {
+            const auto& file = retired[index];
+            if (! file.pins.expired()) {
                 ++index;
                 continue;
             }
-            total -= body.length;
+            auto removed = erase_file(path(file.prefix, file.file));
+            if (removed.is_err()) {
+                errors.push(rstd::move(removed).unwrap_err());
+                ++index;
+                continue;
+            }
+            total -= file.length;
             (void)retired.remove(index);
         }
+        return collect_errors(rstd::move(errors));
+    }
+
+    auto remove_counted_file(ref<str> prefix, u64 id, u64 length) -> Result<empty> {
+        auto removed = erase_file(path(prefix, id));
+        if (removed.is_err())
+            retired.push({ prefix, id, length, Weak<empty>::make() });
+        else
+            total -= length;
+        return removed;
     }
 
     auto remove(u64 id) -> Result<empty> {
-        auto entry = entries.get(id);
-        if (! entry) return Ok(empty {});
-        auto removed = erase_file(path("entry-"_str, id));
-        if (removed.is_err()) return removed;
-        {
-            auto old   = entries.remove(id).unwrap();
-            auto group = groups.get_mut(old.value.key);
-            for (usize index; index < (*group)->len(); ++index) {
-                if ((**group)[index] != id) continue;
-                (void)(*group)->remove(index);
-                break;
-            }
-            if ((*group)->is_empty()) (void)groups.remove(old.value.key);
-            total -= old.sidecar_bytes;
-            retired.push({ old.value.body, old.value.length, old.pins.downgrade() });
+        if (! entries.get(id)) return Ok(empty {});
+        rstd_try(erase_file(path("entry-"_str, id)));
+        auto old   = entries.remove(id).unwrap();
+        auto group = groups.get_mut(old.value.key);
+        for (usize index; index < (*group)->len(); ++index) {
+            if ((**group)[index] != id) continue;
+            (void)(*group)->remove(index);
+            break;
         }
-        clean_retired();
+        if ((*group)->is_empty()) (void)groups.remove(old.value.key);
+        total -= old.sidecar_bytes;
+        if (old.pins.strong_count() == usize(1))
+            return remove_counted_file("body-"_str, old.value.body, old.value.length);
+        retired.push({ "body-"_str, old.value.body, old.value.length, old.pins.downgrade() });
         return Ok(empty {});
     }
 
-    auto drop_pending(u64 id) -> Result<empty> {
+    auto drop_pending(u64 id, ref<str> prefix = "part-"_str) -> Result<empty> {
         auto item = pending.remove(id);
         if (! item) return Ok(empty {});
         const auto length = item->length;
         item              = None();
-        auto removed      = erase_file(path("part-"_str, id));
-        if (removed.is_ok()) total -= length;
-        return removed;
+        return remove_counted_file(prefix, id, length);
     }
 
-    void clean_pending() {
+    auto discard_pending(u64 id) -> Result<empty> {
+        auto state = WriteState::Active;
+        (*pending.get(id))
+            ->state->compare_exchange_strong(
+                state, WriteState::Discarded, Ordering::AcqRel, Ordering::Acquire);
+        return drop_pending(id);
+    }
+
+    auto clean_pending() -> Result<empty> {
         Vec<u64> stale;
         auto     items = pending.iter();
         while (auto item = items.next()) {
             auto [id, entry] = *item;
-            if (entry->aborted->load(Ordering::Acquire)) stale.push(u64(*id));
+            if (entry->state->load(Ordering::Acquire) == WriteState::Aborted) stale.push(u64(*id));
         }
-        for (auto id : stale) (void)drop_pending(id);
+        Vec<Error> errors;
+        for (auto id : stale) {
+            auto removed = drop_pending(id);
+            if (removed.is_err()) errors.push(rstd::move(removed).unwrap_err());
+        }
+        return collect_errors(rstd::move(errors));
     }
 
     auto make_room(u64 extra, ref<str> protected_key = ""_str) -> Result<empty> {
-        clean_retired();
+        (void)clean_retired();
         if (extra > u64(options.max_bytes.to_primitive())) return Err(Error::TooLarge());
         while (total > u64(options.max_bytes.to_primitive()) - extra) {
             u64  victim, oldest = u64::MAX;
@@ -192,22 +230,113 @@ struct DiskIndex {
         return Ok(empty {});
     }
 
-    auto publish_sidecar(u64 id, const Bytes& data) const -> Result<empty> {
+    auto usage() const -> DiskCacheUsage {
+        u64  incoming, obsolete;
+        auto items = pending.values();
+        while (auto item = items.next()) incoming += (*item)->length;
+        for (const auto& file : retired) obsolete += file.length;
+        return { options.max_bytes, total - incoming - obsolete, incoming, obsolete };
+    }
+
+    auto reserve_pending(u64 id, u64 extra) -> Result<bool> {
+        const auto& item    = **pending.get(id);
+        const auto  maximum = u64(options.max_bytes.to_primitive());
+        auto        room    = item.length > maximum || extra > maximum - item.length
+                                  ? Err(Error::TooLarge())
+                                  : make_room(extra, item.key.as_str());
+        if (room.is_ok()) return Ok(true);
+        auto error = rstd::move(room).unwrap_err();
+        if (! capacity_failure(error) || item.spec.generation >= latest_shrink)
+            return Err(rstd::move(error));
+        rstd_try(discard_pending(id));
+        return Ok(false);
+    }
+
+    auto clear() -> Result<empty> {
+        latest_clear = latest_invalidation = ++clock;
+        Vec<Error> errors;
+        Vec<u64>   ids;
+        auto       writes = pending.keys();
+        while (auto id = writes.next()) ids.push(u64(**id));
+        auto reclaimed = clean_retired();
+        if (reclaimed.is_err()) errors.push(rstd::move(reclaimed).unwrap_err());
+        for (auto id : ids) {
+            auto discarded = discard_pending(id);
+            if (discarded.is_err()) errors.push(rstd::move(discarded).unwrap_err());
+        }
+        ids.clear();
+        auto stored = entries.keys();
+        while (auto id = stored.next()) ids.push(u64(**id));
+        for (auto id : ids) {
+            auto removed = remove(id);
+            if (removed.is_err()) errors.push(rstd::move(removed).unwrap_err());
+        }
+        return collect_errors(rstd::move(errors));
+    }
+
+    auto set_maximum(usize bytes) -> Result<empty> {
+        auto old          = options.max_bytes;
+        options.max_bytes = bytes;
+        if (bytes == usize()) return clear();
+        auto maximum = u64(bytes.to_primitive());
+        if (bytes > old && total <= maximum) return Ok(empty {});
+        if (bytes < old) latest_shrink = ++clock;
+
+        Vec<Error> errors;
+        auto       reclaimed = clean_retired();
+        if (reclaimed.is_err()) errors.push(rstd::move(reclaimed).unwrap_err());
+        auto canceled = clean_pending();
+        if (canceled.is_err()) errors.push(rstd::move(canceled).unwrap_err());
+        if (total > maximum) {
+            Vec<u64> writes;
+            auto     items = pending.iter();
+            while (auto item = items.next()) {
+                auto [id, entry] = *item;
+                if (entry->length > maximum) writes.push(u64(*id));
+            }
+            for (auto id : writes) {
+                auto discarded = discard_pending(id);
+                if (discarded.is_err()) errors.push(rstd::move(discarded).unwrap_err());
+            }
+            auto trimmed = make_room(u64());
+            if (trimmed.is_err() && trimmed.as_ref().unwrap_err().is_Capacity()) {
+                writes.clear();
+                items = pending.iter();
+                while (auto item = items.next()) {
+                    auto [id, entry] = *item;
+                    if (entry->length != u64()) writes.push(u64(*id));
+                }
+                for (auto id : writes) {
+                    if (total <= maximum) break;
+                    auto discarded = discard_pending(id);
+                    if (discarded.is_err()) errors.push(rstd::move(discarded).unwrap_err());
+                }
+            } else if (trimmed.is_err()) {
+                errors.push(rstd::move(trimmed).unwrap_err());
+            }
+        }
+        return collect_errors(rstd::move(errors));
+    }
+
+    auto publish_sidecar(u64 id, const Bytes& data) -> Result<empty> {
         auto stage       = path("stage-"_str, id);
         auto destination = path("entry-"_str, id);
-        auto result      = [&]() -> Result<empty> {
-            auto file =
-                rstd_try(create_private(stage), disk_error("create metadata"_str, rstd::move(_e)));
+        auto file =
+            rstd_try(create_private(stage), disk_error("create metadata"_str, rstd::move(_e)));
+        auto result = [&]() -> Result<empty> {
             rstd_try(file.write_all(data.as_slice()),
                      disk_error("write metadata"_str, rstd::move(_e)));
             rstd_try(file.sync_all(), disk_error("sync metadata"_str, rstd::move(_e)));
-            return Ok(empty {});
-        }();
-        if (result.is_ok())
-            result = fs::rename(stage.as_path(), destination.as_path()).map_err([](auto error) {
+            return fs::rename(stage.as_path(), destination.as_path()).map_err([](auto error) {
                 return disk_error("publish metadata"_str, rstd::move(error));
             });
-        if (result.is_err()) (void)erase_file(stage);
+        }();
+        if (result.is_err()) {
+            auto info   = file.metadata();
+            auto length = info.is_ok() ? info->len() : u64(data.len().to_primitive());
+            total += length;
+            (void)remove_counted_file("stage-"_str, id, length);
+        }
         return result;
     }
 
@@ -320,43 +449,57 @@ struct DiskSnapshotData {
     Arc<empty>    pins;
 };
 
+struct DiskReadCursor {
+    Arc<DiskSnapshotData> snapshot;
+    u64                   offset {};
+};
+
 struct DiskReadState {
-    Arc<DiskSnapshotData>  snapshot;
-    rstd::sync::Mutex<u64> offset { u64() };
-    Atomic<bool>           canceled { false };
-    explicit DiskReadState(Arc<DiskSnapshotData> snapshot): snapshot(rstd::move(snapshot)) {}
+    RuntimeHandle                     runtime;
+    lihttpto::Headers                 trailers;
+    rstd::sync::Mutex<DiskReadCursor> cursor;
+    Atomic<bool>                      canceled { false };
+
+    explicit DiskReadState(Arc<DiskSnapshotData> snapshot)
+        : runtime(snapshot->runtime.clone()),
+          trailers(snapshot->metadata.trailers.clone()),
+          cursor(DiskReadCursor { rstd::move(snapshot) }) {}
 };
 
 struct DiskReader {
     Arc<DiskReadState> state;
     auto               next() const -> coro<Result<Option<Bytes>>> {
         return disk_run(
-            state->snapshot->runtime.clone(), [reader = state.clone()]() -> Result<Option<Bytes>> {
-                auto offset = reader->offset.lock().unwrap();
+            state->runtime.clone(), [reader = state.clone()]() -> Result<Option<Bytes>> {
+                auto cursor = reader->cursor.lock().unwrap();
                 if (reader->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
-                const auto& snapshot = *reader->snapshot;
-                if (*offset == snapshot.length) return Ok(None());
-                auto length =
-                    rstd::cmp::min(snapshot.length - *offset, u64(block_size.to_primitive()));
-                auto bytes =
-                    rstd_try(read_block(snapshot.file, *offset, usize(length.to_primitive())));
+                if (! cursor->snapshot) return Ok(None());
+                const auto& snapshot = *cursor->snapshot;
+                if (cursor->offset == snapshot.length) {
+                    cursor->snapshot.reset();
+                    return Ok(None());
+                }
+                auto length = rstd::cmp::min(snapshot.length - cursor->offset,
+                                             u64(block_size.to_primitive()));
+                auto bytes  = rstd_try(
+                    read_block(snapshot.file, cursor->offset, usize(length.to_primitive())));
                 if (reader->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
-                *offset += length;
+                cursor->offset += length;
                 return Ok(Some(Bytes::from_vec(rstd::move(bytes))));
             });
     }
     auto trailers() const -> Result<Option<lihttpto::Headers>> {
         if (state->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
-        return Ok(Some(state->snapshot->metadata.trailers.clone()));
+        return Ok(Some(state->trailers.clone()));
     }
     void cancel() const { state->canceled.store(true, Ordering::Release); }
     auto close() const -> coro<Result<empty>> {
         cancel();
-        return disk_run(state->snapshot->runtime.clone(),
-                        [reader = state.clone()]() -> Result<empty> {
-                            auto offset = reader->offset.lock().unwrap();
-                            return Ok(empty {});
-                        });
+        return disk_run(state->runtime.clone(), [reader = state.clone()]() -> Result<empty> {
+            auto cursor = reader->cursor.lock().unwrap();
+            cursor->snapshot.reset();
+            return Ok(empty {});
+        });
     }
 };
 
@@ -368,10 +511,14 @@ struct DiskSnapshot {
 
 namespace
 {
-auto cache_available(const DiskCacheState& cache, const Cancellation& stop) -> Result<empty> {
-    if (stop.is_canceled()) return Err(Error::Canceled());
+auto cache_available(const DiskCacheState& cache) -> Result<empty> {
     if (cache.closing.load(Ordering::Acquire)) return Err(Error::Closed());
     return Ok(empty {});
+}
+
+auto cache_available(const DiskCacheState& cache, const Cancellation& stop) -> Result<empty> {
+    if (stop.is_canceled()) return Err(Error::Canceled());
+    return cache_available(cache);
 }
 
 auto same_variant(const CacheMetadata& left, const CacheMetadata& right) -> bool {
@@ -379,21 +526,27 @@ auto same_variant(const CacheMetadata& left, const CacheMetadata& right) -> bool
            left.variant.as_slice() == right.variant.as_slice();
 }
 
-auto write_pending(DiskCacheState& cache, u64 id, const Bytes& bytes, const Cancellation& stop)
-    -> Result<empty> {
+auto write_pending(DiskCacheState&           cache,
+                   u64                       id,
+                   const Atomic<WriteState>& state,
+                   const Bytes&              bytes,
+                   const Cancellation&       stop) -> Result<empty> {
     auto index = cache.index.lock().unwrap();
     rstd_try(cache_available(cache, stop));
-    index->clean_pending();
+    if (state.load(Ordering::Acquire) == WriteState::Discarded) return Ok(empty {});
+    (void)index->clean_pending();
     auto pending = index->pending.get_mut(id);
     if (! pending) return Err(Error::Closed());
     auto&      item   = **pending;
     const auto length = u64(bytes.len().to_primitive());
-    if (length > u64(index->options.max_bytes.to_primitive()) - item.length)
-        return Err(Error::TooLarge());
-    rstd_try(index->make_room(length, item.key.as_str()));
+    if (! rstd_try(index->reserve_pending(id, length))) return Ok(empty {});
     auto written = item.file.write_all(bytes.as_slice());
     if (written.is_err()) {
         // A failed write may have advanced the file. Discard it instead of retrying a chunk.
+        if (auto info = item.file.metadata(); info.is_ok()) {
+            index->total = index->total - item.length + info->len();
+            item.length  = info->len();
+        }
         (void)index->drop_pending(id);
         return Err(disk_error("write body"_str, rstd::move(written).unwrap_err()));
     }
@@ -403,16 +556,18 @@ auto write_pending(DiskCacheState& cache, u64 id, const Bytes& bytes, const Canc
     return Ok(empty {});
 }
 
-auto commit_pending(DiskCacheState&     cache,
-                    u64                 id,
-                    lihttpto::Headers   trailers,
-                    const Cancellation& stop) -> Result<CommitResult> {
+auto commit_pending(DiskCacheState&           cache,
+                    u64                       id,
+                    const Atomic<WriteState>& state,
+                    lihttpto::Headers         trailers,
+                    const Cancellation&       stop) -> Result<CommitResult> {
     auto index = cache.index.lock().unwrap();
     rstd_try(cache_available(cache, stop));
+    if (state.load(Ordering::Acquire) == WriteState::Discarded) return Ok(CommitResult::Conflict);
     auto pending = index->pending.get_mut(id);
     if (! pending) return Err(Error::Closed());
     auto& item = **pending;
-    if (item.aborted->load(Ordering::Acquire)) return Err(Error::Canceled());
+    if (state.load(Ordering::Acquire) == WriteState::Aborted) return Err(Error::Canceled());
     if (item.spec.generation < index->latest_invalidation) return Ok(CommitResult::Conflict);
     Option<u64> previous;
     for (auto match : index->ids(item.key)) {
@@ -428,60 +583,76 @@ auto commit_pending(DiskCacheState&     cache,
     record.metadata.trailers = rstd::move(trailers);
     auto data                = rstd_try(disk_format::encode(record));
     if (data.len() > index->options.max_metadata) return Err(Error::TooLarge());
-    rstd_try(index->make_room(u64(data.len().to_primitive()), item.key.as_str()));
+    if (! rstd_try(index->reserve_pending(id, u64(data.len().to_primitive()))))
+        return Ok(CommitResult::Conflict);
     rstd_try(item.file.sync_all(), disk_error("sync body"_str, rstd::move(_e)));
-    if (item.aborted->load(Ordering::Acquire)) return Err(Error::Canceled());
+    if (state.load(Ordering::Acquire) == WriteState::Aborted) return Err(Error::Canceled());
     rstd_try(cache_available(cache, stop));
     auto source      = index->path("part-"_str, id);
     auto destination = index->path("body-"_str, id);
     rstd_try(fs::rename(source.as_path(), destination.as_path()),
              disk_error("publish body"_str, rstd::move(_e)));
     auto published = index->publish_sidecar(id, data);
-    if (published.is_ok() && previous) published = index->remove(*previous);
     if (published.is_err()) {
-        (void)erase_file(index->path("entry-"_str, id));
-        (void)erase_file(destination);
-        (void)index->drop_pending(id);
+        (void)index->drop_pending(id, "body-"_str);
         return Err(rstd::move(published).unwrap_err());
     }
+    const auto sidecar_bytes = u64(data.len().to_primitive());
+    index->total += sidecar_bytes;
+    if (previous) {
+        auto removed = index->remove(*previous);
+        if (removed.is_err()) {
+            (void)index->remove_counted_file("entry-"_str, id, sidecar_bytes);
+            (void)index->drop_pending(id, "body-"_str);
+            return Err(rstd::move(removed).unwrap_err());
+        }
+    }
     (void)index->pending.remove(id);
-    index->total += u64(data.len().to_primitive());
     auto revision = ++index->clock;
-    index->insert(
-        id, Entry { rstd::move(record), u64(data.len().to_primitive()), revision, revision, true });
+    index->insert(id, Entry { rstd::move(record), sidecar_bytes, revision, revision, true });
     return Ok(CommitResult::Published);
 }
 } // namespace
 
 struct DiskTransaction {
-    Arc<DiskCacheState> cache;
-    Arc<Atomic<bool>>   aborted;
-    u64                 id;
+    Arc<DiskCacheState>     cache;
+    Arc<Atomic<WriteState>> state;
+    u64                     id;
 
     auto write(Bytes bytes, TransferContext context) const -> coro<Result<empty>> {
-        return disk_run(cache->runtime.clone(),
-                        [state = cache.clone(),
-                         id    = id,
-                         bytes = rstd::move(bytes),
-                         stop  = context.cancellation()] {
-                            return write_pending(*state, id, bytes, stop);
-                        });
+        auto stop = context.cancellation();
+        rstd_co_try(cache_available(*cache, stop));
+        if (state->load(Ordering::Acquire) == WriteState::Discarded) co_return Ok(empty {});
+        co_return co_await disk_run(cache->runtime.clone(),
+                                    [cache = cache.clone(),
+                                     state = state.clone(),
+                                     id    = id,
+                                     bytes = rstd::move(bytes),
+                                     stop  = rstd::move(stop)] {
+                                        return write_pending(*cache, id, *state, bytes, stop);
+                                    });
     }
     auto commit(lihttpto::Headers trailers, TransferContext context) const
         -> coro<Result<CommitResult>> {
-        return disk_run(cache->runtime.clone(),
-                        [state    = cache.clone(),
-                         id       = id,
-                         trailers = rstd::move(trailers),
-                         stop     = context.cancellation()]() mutable {
-                            return commit_pending(*state, id, rstd::move(trailers), stop);
-                        });
+        auto stop = context.cancellation();
+        rstd_co_try(cache_available(*cache, stop));
+        if (state->load(Ordering::Acquire) == WriteState::Discarded)
+            co_return Ok(CommitResult::Conflict);
+        co_return co_await disk_run(cache->runtime.clone(),
+                                    [cache    = cache.clone(),
+                                     state    = state.clone(),
+                                     id       = id,
+                                     trailers = rstd::move(trailers),
+                                     stop     = rstd::move(stop)]() mutable {
+                                        return commit_pending(
+                                            *cache, id, *state, rstd::move(trailers), stop);
+                                    });
     }
-    void request_abort() const { aborted->store(true, Ordering::Release); }
+    void request_abort() const { state->store(WriteState::Aborted, Ordering::Release); }
     auto abort() const -> coro<Result<empty>> {
         request_abort();
-        return disk_run(cache->runtime.clone(), [state = cache.clone(), id = id] {
-            auto index = state->index.lock().unwrap();
+        return disk_run(cache->runtime.clone(), [cache = cache.clone(), id = id] {
+            auto index = cache->index.lock().unwrap();
             return index->drop_pending(id);
         });
     }
@@ -545,7 +716,7 @@ auto DiskCache::open(RuntimeHandle runtime, PathBuf directory, DiskCacheOptions 
         [runtime   = runtime.clone(),
          directory = rstd::move(directory),
          options]() mutable -> Result<DiskCache> {
-            if (options.max_bytes == usize() || options.max_metadata == usize())
+            if (options.max_metadata == usize())
                 return Err(Error::InvalidOptions("invalid disk cache capacity"_Str));
             rstd_try(fs::create_dir_all(directory.as_path()),
                      disk_error("create directory"_str, rstd::move(_e)));
@@ -580,9 +751,11 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
          stop  = context.cancellation()]() -> Result<CacheLookup> {
             auto index = state->index.lock().unwrap();
             rstd_try(cache_available(*state, stop));
-            index->clean_pending();
-            CacheLookup result { index->clock, {} };
-            auto        address =
+            (void)index->clean_pending();
+            (void)index->make_room(u64());
+            CacheLookup result { index->clock, {}, index->options.max_bytes != usize() };
+            if (! result.writable) return Ok(rstd::move(result));
+            auto address =
                 persistent_key(key.target.as_str(), key.partition.as_str(), key.persistent_scope);
             if (! address) return Ok(rstd::move(result));
             for (auto id : index->ids(*address)) {
@@ -634,18 +807,24 @@ auto DiskCache::begin_write(CacheWriteSpec spec, TransferContext context) const
                 return Err(Error::Unsupported("request has no persistent cache scope"_Str));
             if (spec.metadata.request.method.as_ref() != spec.key.method.as_str())
                 return Err(Error::Contract("cache key and metadata use different methods"_Str));
-            index->clean_pending();
+            if (index->options.max_bytes == usize() || spec.generation < index->latest_clear) {
+                auto write_state = Arc<Atomic<WriteState>>::make(WriteState::Discarded);
+                return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make(
+                    DiskTransaction { state.clone(), rstd::move(write_state), u64() })));
+            }
+            (void)index->clean_pending();
             if (index->next_id == u64::MAX) return Err(Error::Capacity());
-            auto id      = index->next_id++;
-            auto file    = rstd_try(create_private(index->path("part-"_str, id)),
-                                    disk_error("create body"_str, rstd::move(_e)));
-            auto aborted = Arc<Atomic<bool>>::make(false);
-            index->pending.insert(
-                id,
-                Pending {
-                    rstd::move(spec), address.take().unwrap(), rstd::move(file), aborted.clone() });
+            auto id          = index->next_id++;
+            auto file        = rstd_try(create_private(index->path("part-"_str, id)),
+                                        disk_error("create body"_str, rstd::move(_e)));
+            auto write_state = Arc<Atomic<WriteState>>::make(WriteState::Active);
+            index->pending.insert(id,
+                                  Pending { rstd::move(spec),
+                                            address.take().unwrap(),
+                                            rstd::move(file),
+                                            write_state.clone() });
             return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make(
-                DiskTransaction { state.clone(), rstd::move(aborted), id })));
+                DiskTransaction { state.clone(), rstd::move(write_state), id })));
         });
 }
 
@@ -663,7 +842,7 @@ auto DiskCache::update(u64             id,
             auto index = state->index.lock().unwrap();
             rstd_try(cache_available(*state, stop));
             auto entry = index->entries.get_mut(id);
-            if (! entry || (*entry)->revision > generation ||
+            if (index->options.max_bytes == usize() || ! entry || (*entry)->revision > generation ||
                 index->latest_invalidation > generation)
                 return Ok(CommitResult::Conflict);
             const auto& original = (*entry)->value;
@@ -682,7 +861,13 @@ auto DiskCache::update(u64             id,
             }
             auto data = rstd_try(disk_format::encode(record));
             if (data.len() > index->options.max_metadata) return Err(Error::TooLarge());
-            rstd_try(index->make_room(u64(data.len().to_primitive()), record.key.as_str()));
+            auto room = index->make_room(u64(data.len().to_primitive()), record.key.as_str());
+            if (room.is_err()) {
+                auto error = rstd::move(room).unwrap_err();
+                if (generation < index->latest_shrink && capacity_failure(error))
+                    return Ok(CommitResult::Conflict);
+                return Err(rstd::move(error));
+            }
             rstd_try(cache_available(*state, stop));
             for (auto other_id : replaced) rstd_try(index->remove(other_id));
             rstd_try(index->publish_sidecar(id, data));
@@ -713,6 +898,32 @@ auto DiskCache::invalidate(CacheTarget target, TransferContext context) const
                     });
 }
 
+auto DiskCache::usage() const -> coro<Result<DiskCacheUsage>> {
+    return disk_run(state_->runtime.clone(), [state = state_.clone()]() -> Result<DiskCacheUsage> {
+        auto index = state->index.lock().unwrap();
+        rstd_try(cache_available(*state));
+        (void)index->clean_pending();
+        (void)index->make_room(u64());
+        return Ok(index->usage());
+    });
+}
+
+auto DiskCache::clear() const -> coro<Result<empty>> {
+    return disk_run(state_->runtime.clone(), [state = state_.clone()]() -> Result<empty> {
+        auto index = state->index.lock().unwrap();
+        rstd_try(cache_available(*state));
+        return index->clear();
+    });
+}
+
+auto DiskCache::set_maximum(usize bytes) const -> coro<Result<empty>> {
+    return disk_run(state_->runtime.clone(), [state = state_.clone(), bytes]() -> Result<empty> {
+        auto index = state->index.lock().unwrap();
+        rstd_try(cache_available(*state));
+        return index->set_maximum(bytes);
+    });
+}
+
 void DiskCache::request_close() const {
     state_->closing.store(true, Ordering::Release);
 }
@@ -726,7 +937,7 @@ auto DiskCache::close() const -> coro<Result<empty>> {
         auto     items = index->pending.keys();
         while (auto id = items.next()) abandoned.push(u64(**id));
         for (auto id : abandoned) (void)index->drop_pending(id);
-        index->clean_retired();
+        (void)index->clean_retired();
         index->lock = None();
         return Ok(empty {});
     });
