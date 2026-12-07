@@ -107,7 +107,7 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
     limits.maximum_streams       = client->options.max_http2_streams;
     limits.receive_window        = client->options.receive_window;
     limits.maximum_informational = client->options.max_informational;
-    auto created                 = lihttpto::h2::ClientConnection::make(limits);
+    auto created = lihttpto::h2::ClientConnection::make(limits, client->buffer_allocator.clone());
     if (created.is_err()) {
         initial.body->fail(http2_error(rstd::move(created).unwrap_err()));
         initial.request.body().cancel();

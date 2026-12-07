@@ -52,10 +52,11 @@ public:
     TunnelClient(const TunnelClient&) = delete;
     auto operator=(TunnelClient&&) noexcept -> TunnelClient&;
     ~TunnelClient();
-    static auto make(ResourceContext  resources,
-                     lihttpto::Url    proxy_url,
-                     RouteChoice      route,
-                     TransportOptions options = {}) -> Result<TunnelClient>;
+    static auto make(ResourceContext              resources,
+                     lihttpto::Url                proxy_url,
+                     RouteChoice                  route,
+                     TransportOptions             options          = {},
+                     rstd::alloc::SharedAllocator buffer_allocator = {}) -> Result<TunnelClient>;
     auto        clone() const -> TunnelClient;
     auto        open(String authority, Vec<lihttpto::h2::Field> fields = {}) const
         -> Result<PendingTunnel>;

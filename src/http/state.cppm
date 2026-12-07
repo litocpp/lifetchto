@@ -94,12 +94,16 @@ struct NativeState {
     EngineHandle                    resources;
     BackendIdentity                 identity;
     TransportOptions                options;
+    rstd::alloc::SharedAllocator    buffer_allocator;
     rstd::sync::Mutex<NativeFields> fields { NativeFields {} };
     Event                           changed;
-    NativeState(ResourceContext resources, TransportOptions options)
+    NativeState(ResourceContext              resources,
+                TransportOptions             options,
+                rstd::alloc::SharedAllocator buffer_allocator)
         : runtime(resources.runtime()),
           resources(resources.handle()),
-          options(rstd::move(options)) {}
+          options(rstd::move(options)),
+          buffer_allocator(rstd::move(buffer_allocator)) {}
 };
 auto body_stop(Arc<BodyState> body, bool writing = false) -> coro<Error>;
 auto connect_stop(Arc<BodyState> body, Instant deadline) -> coro<Error>;

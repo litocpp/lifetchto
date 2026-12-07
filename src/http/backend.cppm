@@ -182,9 +182,10 @@ public:
     auto operator=(NativeBackend&&) noexcept -> NativeBackend&;
     NativeBackend(const NativeBackend&) = delete;
     ~NativeBackend();
-    static auto make(ResourceContext resources, TransportOptions options = {})
-        -> Result<NativeBackend>;
-    auto clone() const -> NativeBackend;
+    static auto make(ResourceContext              resources,
+                     TransportOptions             options          = {},
+                     rstd::alloc::SharedAllocator buffer_allocator = {}) -> Result<NativeBackend>;
+    auto        clone() const -> NativeBackend;
     auto prepare(lihttpto::RequestParts parts,
                  UploadMetadata         upload,
                  RouteChoice            route = {},

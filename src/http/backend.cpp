@@ -541,8 +541,9 @@ auto NativeBackend::clone() const -> NativeBackend {
     }
     return NativeBackend(state_.clone(), registration_.clone());
 }
-auto NativeBackend::make(ResourceContext resources, TransportOptions options)
-    -> Result<NativeBackend> {
+auto NativeBackend::make(ResourceContext              resources,
+                         TransportOptions             options,
+                         rstd::alloc::SharedAllocator buffer_allocator) -> Result<NativeBackend> {
     auto proxy = options.proxy.validate({ .http = true,
 #if LITO_FEAT_TLS
                                           .https = true,
@@ -578,7 +579,8 @@ auto NativeBackend::make(ResourceContext resources, TransportOptions options)
     if (options.proxy_tls.is_some() && options.proxy_tls->version_policy() != VersionPolicy::Http1)
         return Err(Error::InvalidOptions("HTTPS proxy TLS profile must use HTTP/1"_Str));
 #endif
-    auto state    = Arc<NativeState>::make(resources.clone(), rstd::move(options));
+    auto state = Arc<NativeState>::make(
+        resources.clone(), rstd::move(options), rstd::move(buffer_allocator));
     auto attached = resources.attach(
         empty {}, Arc<rstd::dyn<ManagedResource>>::make(NativeOwner { state.clone() }));
     if (attached.is_err()) return Err(rstd::move(attached).unwrap_err().error);

@@ -548,7 +548,8 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
     limits.maximum_streams       = pool->native->options.max_http2_streams;
     limits.receive_window        = pool->native->options.receive_window;
     limits.maximum_informational = pool->native->options.max_informational;
-    auto created                 = lihttpto::h2::ClientConnection::make(limits);
+    auto created =
+        lihttpto::h2::ClientConnection::make(limits, pool->native->buffer_allocator.clone());
     if (created.is_err() && fatal.is_none())
         fatal = Some(http2_error(rstd::move(created).unwrap_err()));
     Option<lihttpto::h2::ClientConnection> protocol;
@@ -1168,10 +1169,11 @@ auto TunnelClient::wait_closed() const -> coro<CleanupReport> {
 auto TunnelClient::take_close_result() const -> Option<Result<empty>> {
     return registration_->take_release_result();
 }
-auto TunnelClient::make(ResourceContext  resources,
-                        lihttpto::Url    proxy_url,
-                        RouteChoice      route,
-                        TransportOptions options) -> Result<TunnelClient> {
+auto TunnelClient::make(ResourceContext              resources,
+                        lihttpto::Url                proxy_url,
+                        RouteChoice                  route,
+                        TransportOptions             options,
+                        rstd::alloc::SharedAllocator buffer_allocator) -> Result<TunnelClient> {
 #if LITO_FEAT_HTTP2 && LITO_FEAT_TLS
     auto origin = proxy_url.http_origin();
     if (origin.is_none() || origin->scheme != "https"_str || proxy_url.userinfo().is_some() ||
@@ -1188,7 +1190,8 @@ auto TunnelClient::make(ResourceContext  resources,
     }
     if (options.tls->version_policy() == VersionPolicy::Http1)
         return Err(Error::InvalidOptions("CONNECT client requires h2 ALPN"_Str));
-    auto backend = NativeBackend::make(resources.clone(), rstd::move(options));
+    auto backend =
+        NativeBackend::make(resources.clone(), rstd::move(options), rstd::move(buffer_allocator));
     if (backend.is_err()) return Err(rstd::move(backend).unwrap_err());
     auto native = backend->state_.clone();
     auto pool   = Arc<TunnelPool>::make(rstd::move(*backend),
@@ -1204,6 +1207,7 @@ auto TunnelClient::make(ResourceContext  resources,
     (void)resources;
     (void)proxy_url;
     (void)route;
+    (void)buffer_allocator;
     (void)options;
     return Err(Error::Unsupported("CONNECT tunnels require features tls and http2"_Str));
 #endif

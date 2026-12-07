@@ -14,6 +14,7 @@ enum class ConnectionClose
 struct Connection {
     bool                            http2 {};
     Bytes                           pending;
+    rstd::alloc::SharedAllocator    buffer_allocator;
     Option<rstd::async::io::Stream> tcp;
 #if RSTD_OS_UNIX
     Option<rstd::net::UnixStream> unix;

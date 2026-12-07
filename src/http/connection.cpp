@@ -38,24 +38,42 @@ void record_io_cleanup(const Arc<BodyState>& body, rstd::io::Result<empty> resul
     if (result.is_err()) body->record_cleanup(Err(Error::Connect(rstd::move(result).unwrap_err())));
 }
 
-auto buffered(Bytes bytes) -> coro<Result<Bytes>> {
-    co_return Ok(rstd::move(bytes));
+auto receive_ready(Result<Bytes> result) -> coro<Result<Bytes>> {
+    co_return rstd::move(result);
 }
+
+#if RSTD_OS_UNIX
+auto receive_unix(coro<rstd::net::StreamReceive> pending) -> coro<Result<Bytes>> {
+    auto received = co_await rstd::move(pending);
+    if (received.result.is_err())
+        co_return Err(Error::Connect(rstd::move(received.result).unwrap_err()));
+    co_return Ok(received.buffer.freeze());
+}
+#endif
 
 auto Connection::recv(usize size) -> coro<Result<Bytes>> {
     if (! pending.is_empty()) {
         auto count  = rstd::min(size, pending.len());
         auto result = pending.slice(usize(), count);
         pending.advance(count);
-        return buffered(rstd::move(result));
+        return receive_ready(Ok(rstd::move(result)));
     }
 #if LITO_FEAT_TLS
-    if (tls.is_some()) return tls_result(tls->recv(size));
+    if (tls.is_some()) return tls_result(tls->recv(size, buffer_allocator.clone()));
 #endif
 #if RSTD_OS_UNIX
-    if (unix.is_some()) return io_result(unix->recv(size));
+    if (unix.is_some()) {
+        if (size == usize())
+            return receive_ready(Err(Error::Connect(rstd::io::Error::from_kind(
+                rstd::io::ErrorKind { rstd::io::ErrorKind::InvalidInput }))));
+        auto buffer = rstd::bytes::BytesMut::try_with_capacity_in(size, buffer_allocator.clone());
+        if (buffer.is_err())
+            return receive_ready(Err(Error::Connect(rstd::io::Error::from_kind(
+                rstd::io::ErrorKind { rstd::io::ErrorKind::OutOfMemory }))));
+        return receive_unix(unix->recv_into(rstd::move(buffer).unwrap()));
+    }
 #endif
-    return io_result(tcp->recv(size));
+    return io_result(tcp->recv(size, buffer_allocator.clone()));
 }
 
 auto Connection::send(Bytes bytes) -> coro<Result<usize>> {
@@ -519,6 +537,7 @@ auto connect_native(Arc<NativeState>     client,
     }
     if (Instant::now() >= deadline) co_return Err(Error::Timeout());
     Connection connection;
+    connection.buffer_allocator = client->buffer_allocator.clone();
     if (slot->route.is_some() && (*slot->route)->unix_path().is_some()) {
 #if RSTD_OS_UNIX
         auto prepared =
