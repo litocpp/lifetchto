@@ -449,7 +449,7 @@ struct TunnelIo {
     Option<Result<usize>> written;
 };
 struct TunnelWake {
-    TunnelIo*           io;
+    mut_ref<TunnelIo>   io;
     EventWait           changed;
     Option<TunnelTimer> timer;
     bool                immediate {};
@@ -565,10 +565,10 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
     constexpr usize             batch_limit { 64 * 1024 };
     auto settings_deadline = Instant::now() + pool->native->options.connect_timeout;
     auto idle_deadline     = Instant::now() + pool->native->options.idle_timeout;
-    auto find              = [&](u32 id) -> TunnelStreamState* {
+    auto find              = [&](u32 id) -> Option<mut_ref<TunnelStreamState>> {
         for (const auto& stream : streams)
-            if (stream->id == id) return stream.as_ptr().as_raw_ptr();
-        return nullptr;
+            if (stream->id == id) return Some(stream.deref_mut());
+        return None();
     };
     auto queue = [&] {
         if (protocol.is_none()) return;
@@ -576,7 +576,8 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
         for (auto& item : output) {
             ++scheduled;
             if (item.stream != u32())
-                if (auto* stream = find(item.stream)) stream->last_serial = scheduled;
+                if (auto stream = find(item.stream); stream.is_some())
+                    (*stream)->last_serial = scheduled;
             outgoing.push(TunnelWire { rstd::move(item), scheduled });
         }
     };
@@ -626,8 +627,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 auto  begin = rstd::cmp::max(wire.offset, wire.output.payload_offset);
                 auto  end   = rstd::min(wire.offset + count,
                                         wire.output.payload_offset + wire.output.payload_length);
-                if (auto* stream = find(wire.output.stream)) {
-                    auto f = stream->fields.lock().unwrap();
+                if (auto found = find(wire.output.stream); found.is_some()) {
+                    auto stream = *found;
+                    auto f      = stream->fields.lock().unwrap();
                     if (end > begin) {
                         if (f->initial_write.is_some() && ! f->initial_write->done) {
                             auto& write = *f->initial_write;
@@ -697,8 +699,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
             progress = true;
             RSTD_MATCH(item) {
                 RSTD_CASE(Head, stream, head, informational) {
-                    auto* s = find(stream);
-                    if (! s) break;
+                    auto found = find(stream);
+                    if (found.is_none()) break;
+                    auto s = *found;
                     {
                         auto f = s->fields.lock().unwrap();
                         if (f->head.is_none() && ! f->transferred && ! f->failed)
@@ -728,8 +731,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                     break;
                 }
                 RSTD_CASE(Data, stream, bytes) {
-                    auto* s = find(stream);
-                    if (! s) break;
+                    auto found = find(stream);
+                    if (found.is_none()) break;
+                    auto s = *found;
                     {
                         auto f = s->fields.lock().unwrap();
                         f->buffered += bytes.len();
@@ -739,13 +743,14 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                     break;
                 }
                 RSTD_CASE(Trailers, stream, headers) {
-                    auto* s = find(stream);
-                    if (s) s->fail(protocol_error("trailers in CONNECT tunnel"_Str));
+                    if (auto s = find(stream); s.is_some())
+                        (*s)->fail(protocol_error("trailers in CONNECT tunnel"_Str));
                     break;
                 }
                 RSTD_CASE(End, stream) {
-                    auto* s = find(stream);
-                    if (! s) break;
+                    auto found = find(stream);
+                    if (found.is_none()) break;
+                    auto s = *found;
                     {
                         auto f        = s->fields.lock().unwrap();
                         f->remote_end = true;
@@ -754,8 +759,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                     break;
                 }
                 RSTD_CASE(Reset, stream, code) {
-                    auto* s = find(stream);
-                    if (! s) break;
+                    auto found = find(stream);
+                    if (found.is_none()) break;
+                    auto s = *found;
                     bool graceful;
                     {
                         auto f   = s->fields.lock().unwrap();
@@ -917,9 +923,8 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 Bytes bytes;
                 usize count;
                 bool  ending = ! initial && f->shutdown_requested && f->write.is_none();
-                auto* write =
-                    initial ? &*f->initial_write : (f->write.is_some() ? &*f->write : nullptr);
-                if (write && ! write->done) {
+                auto& write  = initial ? f->initial_write : f->write;
+                if (write.is_some() && ! write->done) {
                     count =
                         rstd::min(write->bytes.len() - write->queued, protocol->writable(s->id));
                     if (count != usize())
@@ -970,12 +975,13 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                         ++batch.frames;
                     }
                     batch.bytes  = batch_buffer.freeze();
+                    batch_buffer = {};
                     batch.copied = true;
                 }
                 for (usize i; i < batch.frames; ++i)
                     if (outgoing[i].output.headers_start)
-                        if (auto* s = find(outgoing[i].output.stream)) {
-                            auto f = s->fields.lock().unwrap();
+                        if (auto s = find(outgoing[i].output.stream); s.is_some()) {
+                            auto f = (*s)->fields.lock().unwrap();
                             if (f->head.is_none() && ! f->transferred && ! f->failed)
                                 f->stage = Some(ConnectStage::ConnectWrite);
                         }
@@ -987,7 +993,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 native->send_confirmed(current->bytes.slice(current->offset, current->bytes.len()))
                     .into_future());
         if (io.read.is_none()) io.read = Some(native->recv(usize(16384)).into_future());
-        co_await TunnelWake { &io,
+        co_await TunnelWake { mut_ref<TunnelIo>::from_ref(io),
                               rstd::move(event),
                               wake_at.is_some() ? Some(rstd::async::into_future(
                                                       rstd::async::sleep(remaining(*wake_at))))

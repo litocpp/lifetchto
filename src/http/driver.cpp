@@ -210,8 +210,7 @@ auto read_response(Connection&                                      connection,
                     co_return Err(protocol_error(String::make("invalid HTTP response body"_str),
                                                  Some(progress.unwrap_err())));
                 if (! progress->data.is_empty()) {
-                    auto offset = usize(static_cast<rstd::size_t>(progress->data.as_raw_ptr() -
-                                                                  bytes.as_slice().as_raw_ptr()));
+                    auto offset = progress->data_offset();
                     auto chunk  = bytes.slice(offset, offset + progress->data.len());
                     {
                         auto f      = work.body->fields.lock().unwrap();
@@ -273,7 +272,7 @@ auto receive_response(Connection&                                      connectio
 }
 template<class F>
 struct ReadProbe {
-    F* future;
+    mut_ref<F> future;
     using Output = Option<rstd::future::future_output_t<F>>;
     auto poll(mut_ref<ReadProbe> self, rstd::task::Context& cx) -> rstd::task::Poll<Output> {
         auto result = rstd::future::poll(*self->future, cx);
@@ -393,7 +392,9 @@ auto driver(Arc<NativeState> client, Arc<Slot> slot) -> coro<empty> {
             if (rstd::move(result).unwrap_right().is_right()) break;
         }
         if (! checkout) break;
-        auto prior = co_await ReadProbe { rstd::addressof(*idle_read) };
+        auto prior = co_await ReadProbe {
+            mut_ref<rstd::async::coro<Result<Bytes>>::Future>::from_ref(*idle_read)
+        };
         if (prior.is_some()) {
             idle_failure = true;
             idle_read    = None();

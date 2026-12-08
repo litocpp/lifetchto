@@ -126,19 +126,21 @@ public:
         input.extend_from_slice(state_->username->as_slice());
         input.push(u8(':'));
         input.extend_from_slice(state_->password.as_slice());
-        constexpr char alphabet[] =
+        constexpr char alphabet_storage[] =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        String result = "Basic "_Str;
-        auto   bytes  = input.as_slice();
+        const auto alphabet = slice<char>::from_array(alphabet_storage);
+        String     result   = "Basic "_Str;
+        auto       bytes    = input.as_slice();
         for (usize i {}; i < input.len(); i += usize(3)) {
             auto first  = bytes[i].to_primitive();
             auto second = i + usize(1) < input.len() ? bytes[i + usize(1)].to_primitive() : 0;
             auto third  = i + usize(2) < input.len() ? bytes[i + usize(2)].to_primitive() : 0;
-            result.push_ascii(alphabet[first >> 2]);
-            result.push_ascii(alphabet[((first & 3) << 4) | (second >> 4)]);
-            result.push_ascii(
-                i + usize(1) < input.len() ? alphabet[((second & 15) << 2) | (third >> 6)] : '=');
-            result.push_ascii(i + usize(2) < input.len() ? alphabet[third & 63] : '=');
+            result.push_ascii(alphabet[usize(first >> 2)]);
+            result.push_ascii(alphabet[usize(((first & 3) << 4) | (second >> 4))]);
+            result.push_ascii(i + usize(1) < input.len()
+                                  ? alphabet[usize(((second & 15) << 2) | (third >> 6))]
+                                  : '=');
+            result.push_ascii(i + usize(2) < input.len() ? alphabet[usize(third & 63)] : '=');
         }
         return Some(rstd::move(result));
     }
@@ -272,8 +274,10 @@ public:
         if (state_->mode == ProxyMode::System && ! supported.system_snapshot)
             return Err(
                 Error::Unsupported("backend does not support a shared system proxy snapshot"_Str));
-        for (const auto* endpoint : array<const Option<ProxyEndpoint>*, 3> {
-                 &state_->http, &state_->https, &state_->all }) {
+        for (auto endpoint : array<ref<Option<ProxyEndpoint>>, 3> {
+                 ref<Option<ProxyEndpoint>>::from_ref(state_->http),
+                 ref<Option<ProxyEndpoint>>::from_ref(state_->https),
+                 ref<Option<ProxyEndpoint>>::from_ref(state_->all) }) {
             if (endpoint->is_none()) continue;
             bool accepted;
             switch ((**endpoint).type()) {

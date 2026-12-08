@@ -36,8 +36,7 @@ auto corrupt() -> Error {
 }
 
 auto region(slice<u8> bytes, usize start, usize length) -> slice<u8> {
-    if (length == usize()) return {};
-    return slice<u8>::from_raw_parts(bytes.as_raw_ptr() + start.to_primitive(), length);
+    return bytes.subslice(start, length);
 }
 
 struct Writer {

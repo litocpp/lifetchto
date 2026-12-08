@@ -327,7 +327,7 @@ auto drain_response(ResponseBody body, usize limit, Duration timeout, TransferCo
     if (ready.is_left()) co_return rstd::move(ready).unwrap_left();
     co_return Err(Error::Timeout());
 }
-auto retry_delay(const RetryPolicy& policy, usize retries, const lihttpto::ResponseHead* head)
+auto retry_delay(const RetryPolicy& policy, usize retries, Option<ref<lihttpto::ResponseHead>> head)
     -> Result<Duration> {
     auto cap = policy.max_backoff.as_millis();
     auto ms  = rstd::cmp::min(policy.backoff.as_millis(), cap);
@@ -344,8 +344,8 @@ auto retry_delay(const RetryPolicy& policy, usize retries, const lihttpto::Respo
         ms         = extra > cap - ms ? cap : ms + extra;
     }
     auto wait = Duration::from_millis(ms);
-    if (head && policy.respect_retry_after) {
-        auto parsed = lihttpto::retry_after(head->headers);
+    if (head.is_some() && policy.respect_retry_after) {
+        auto parsed = lihttpto::retry_after((*head)->headers);
         if (parsed.is_ok() && parsed->is_some()) {
             auto seconds = (**parsed).delay(cache_now());
             auto server  = Duration::from_secs(u64(seconds.to_primitive()));
@@ -365,28 +365,34 @@ auto status_allowed(const RetryPolicy& policy, u16 status) -> bool {
         if (value == status) return true;
     return false;
 }
-auto decide_retry(const RetryPolicy&            policy,
-                  const lihttpto::RequestParts& parts,
-                  const Error*                  error,
-                  const lihttpto::ResponseHead* head,
-                  RemoteOutcome                 remote,
-                  usize                         retries,
-                  usize                         classified) -> Result<RetryDecision> {
+auto decide_retry(const RetryPolicy&                  policy,
+                  const lihttpto::RequestParts&       parts,
+                  Option<ref<Error>>                  error,
+                  Option<ref<lihttpto::ResponseHead>> head,
+                  RemoteOutcome                       remote,
+                  usize                               retries,
+                  usize                               classified) -> Result<RetryDecision> {
     if (retries >= policy.max_retries) return Ok(RetryDecision {});
     bool retry = false;
-    if (error)
+    if (error.is_some())
         retry = classified < policy.connect_retries &&
-                (error->is_Connect() || error->is_Resolve()) &&
+                ((*error)->is_Connect() || (*error)->is_Resolve()) &&
                 (remote == RemoteOutcome::NotDispatched || method_allowed(policy, parts.method));
     else
-        retry = head && classified < policy.status_retries &&
-                status_allowed(policy, head->status.value()) &&
+        retry = head.is_some() && classified < policy.status_retries &&
+                status_allowed(policy, (*head)->status.value()) &&
                 method_allowed(policy, parts.method);
     if (! retry && policy.decider.is_none()) return Ok(RetryDecision {});
     auto delay = retry_delay(policy, retries, head);
     if (delay.is_err()) return Err(rstd::move(delay).unwrap_err());
     if (policy.decider.is_some())
-        return (*policy.decider)->decide({ parts, error, head, remote, retries, *delay });
+        return (*policy.decider)
+            ->decide({ parts,
+                       error.is_some() ? &**error : nullptr,
+                       head.is_some() ? &**head : nullptr,
+                       remote,
+                       retries,
+                       *delay });
     return Ok(RetryDecision { retry, *delay });
 }
 struct TapFields {
@@ -985,8 +991,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             if (state->policy.retry.is_some() && ! context.cancellation().is_canceled()) {
                 auto decision = decide_retry(*state->policy.retry,
                                              request.parts,
-                                             &error,
-                                             nullptr,
+                                             Some(ref<Error>::from_ref(error)),
+                                             None<ref<lihttpto::ResponseHead>>(),
                                              report->logical.remote,
                                              retries,
                                              connect_retries);
@@ -1125,8 +1131,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             ! context.cancellation().is_canceled()) {
             auto decision = decide_retry(*state->policy.retry,
                                          request.parts,
-                                         nullptr,
-                                         &message.head,
+                                         None<ref<Error>>(),
+                                         Some(ref<lihttpto::ResponseHead>::from_ref(message.head)),
                                          remote,
                                          retries,
                                          status_retries);

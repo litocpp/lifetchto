@@ -118,17 +118,19 @@ struct CacheDirectory {
             return Err(disk_error("enumerate entries"_str, rstd::io::Error::last_os_error()));
         (void)rstd::move(directory).into_raw_fd();
         for (;;) {
-            errno       = 0;
+            [[unsafe]] { errno = 0; }
             auto* entry = ::readdir(stream.files);
             if (! entry) {
-                if (errno)
-                    return Err(disk_error("enumerate entry"_str, rstd::io::Error::last_os_error()));
+                int code;
+                [[unsafe]] { code = errno; }
+                if (code != 0)
+                    return Err(disk_error("enumerate entry"_str,
+                                          rstd::io::Error::from_raw_os_error(i32(code))));
                 return Ok(empty {});
             }
-            [[unsafe]] {
-                if (auto name = rstd::ffi::CStr::from_ptr(entry->d_name).to_str(); name.is_ok())
-                    rstd_try(visit(*name));
-            }
+            Option<ref<str>> name;
+            [[unsafe]] { name = rstd::ffi::CStr::from_ptr(entry->d_name).to_str().ok(); }
+            if (name.is_some()) rstd_try(visit(*name));
         }
 #else
         return Err(Error::Unsupported("enumeration of an open directory is unavailable"_Str));
@@ -492,7 +494,7 @@ namespace
 auto read_block(const fs::File& file, u64 offset, usize length) -> Result<Vec<u8>> {
     Vec<u8> buffer;
     buffer.resize(length, u8());
-    rstd_try(file.read_exact_at(buffer.as_mut_slice().as_mut_ref(), offset),
+    rstd_try(file.read_exact_at(buffer.deref_mut(), offset),
              disk_error("read body"_str, rstd::move(_e)));
     return Ok(rstd::move(buffer));
 }
