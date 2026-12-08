@@ -74,6 +74,41 @@ struct ExecutionPolicy {
     CacheMode              cache { CacheMode::Disabled };
     auto                   clone() const -> ExecutionPolicy;
 };
+struct CacheAdmissionContext {
+    const lihttpto::RequestParts& request;
+    const lihttpto::ResponseHead& response;
+    const lihttpto::CachePolicy&  policy;
+    const lihttpto::ResponseHead* wire_response {};
+};
+struct CacheAdmission {
+    template<class Self, class = void>
+    struct Api {
+        using Trait = CacheAdmission;
+        auto admit(const CacheAdmissionContext& context) const -> bool {
+            return rstd::trait_call<0>(this, context);
+        }
+    };
+    template<class T>
+    using Funcs = rstd::TraitFuncs<&T::admit>;
+};
+struct CacheReceiptState;
+struct CacheReceiptAccess;
+class CacheReceipt {
+    Arc<CacheReceiptState> state_;
+    explicit CacheReceipt(Arc<CacheReceiptState> state);
+    friend struct CacheReceiptAccess;
+
+public:
+    CacheReceipt();
+    CacheReceipt(CacheReceipt&&);
+    auto operator=(CacheReceipt&&) -> CacheReceipt&;
+    ~CacheReceipt();
+    auto clone() const -> CacheReceipt;
+    // Call after consuming the response. No matching transaction returns false.
+    auto confirm() const -> coro<Result<bool>>;
+    auto invalidate() const -> coro<Result<bool>>;
+    void request_abort() const;
+};
 struct RouteProvider {
     template<class Self, class = void>
     struct Api {
@@ -152,6 +187,9 @@ struct ExecuteOptions {
     Option<ExecutionObserver> report;
     Option<TotalTimeout>      total_timeout;
     RequestCookies            cookies;
+    Option<Arc<rstd::dyn<CacheAdmission>>> cache_admission;
+    bool                                   cache_after_redirect { true };
+    Option<CacheReceipt>                   cache_receipt;
     auto                      clone() const -> ExecuteOptions;
 };
 struct ClientConfig {

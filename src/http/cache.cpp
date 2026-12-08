@@ -17,6 +17,14 @@ auto open_snapshot(Arc<rstd::dyn<CacheSnapshot>> snapshot, TransferContext conte
 auto CacheEntry::open(TransferContext context) const -> coro<Result<ResponseBody>> {
     return open_snapshot(snapshot_.clone(), rstd::move(context));
 }
+auto invalidate_snapshot(Option<Arc<rstd::dyn<Fn<coro<Result<bool>>()>>>> callback)
+    -> coro<Result<bool>> {
+    if (! callback) co_return Ok(false);
+    co_return co_await (**callback)();
+}
+auto CacheEntry::invalidate() const -> coro<Result<bool>> {
+    return invalidate_snapshot(invalidator_.clone());
+}
 auto transaction_write(Arc<rstd::dyn<CacheTransaction>> tx, Bytes bytes, TransferContext context)
     -> coro<Result<empty>> {
     co_return co_await tx->write(rstd::move(bytes), rstd::move(context));

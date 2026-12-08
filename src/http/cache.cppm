@@ -59,17 +59,25 @@ struct CacheSnapshot {
     template<class T>
     using Funcs = rstd::TraitFuncs<&T::metadata, &T::open>;
 };
+struct CacheReceiptAccess;
 class CacheEntry {
+    friend struct CacheReceiptAccess;
+    using Invalidator = rstd::dyn<Fn<coro<Result<bool>>()>>;
     u64                           id_;
     Arc<rstd::dyn<CacheSnapshot>> snapshot_;
+    Option<Arc<Invalidator>>      invalidator_;
 
 public:
-    CacheEntry(u64 id, Arc<rstd::dyn<CacheSnapshot>> snapshot)
-        : id_(id), snapshot_(rstd::move(snapshot)) {}
-    auto clone() const -> CacheEntry { return { id_, snapshot_.clone() }; }
+    CacheEntry(u64                           id,
+               Arc<rstd::dyn<CacheSnapshot>> snapshot,
+               Option<Arc<Invalidator>>      invalidator = {})
+        : id_(id), snapshot_(rstd::move(snapshot)), invalidator_(rstd::move(invalidator)) {}
+    auto clone() const -> CacheEntry { return { id_, snapshot_.clone(), invalidator_.clone() }; }
     auto id() const -> u64 { return id_; }
     auto metadata() const -> const CacheMetadata& { return snapshot_->metadata(); }
     auto open(TransferContext context) const -> coro<Result<ResponseBody>>;
+    // Does not invalidate a replacement for this snapshot.
+    auto invalidate() const -> coro<Result<bool>>;
 };
 struct CacheLookup {
     u64             generation;

@@ -1,5 +1,10 @@
 module;
 #include <rstd/macro.hpp>
+#if defined(__unix__) || defined(__APPLE__)
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#endif
 module lifetchto.http;
 import :disk_cache;
 import :disk_format;
@@ -44,17 +49,92 @@ auto persistent_key(ref<str> target, ref<str> partition, const Option<String>& n
         "{}:{}{}:{}{}", name->len(), name->as_str(), partition.len(), partition, target));
 }
 
-auto erase_file(const PathBuf& path) -> Result<empty> {
-    auto removed = fs::remove_file(path.as_path());
-    if (removed.is_err() &&
-        removed.as_ref().unwrap_err().kind().code != rstd::io::ErrorKind::NotFound)
-        return Err(disk_error("remove"_str, rstd::move(removed).unwrap_err()));
-    return Ok(empty {});
-}
+struct CacheDirectory {
+    PathBuf         base;
+    Option<fs::Dir> dir;
 
-auto create_private(const PathBuf& path) -> rstd::io::Result<fs::File> {
-    return fs::File::options().write(true).create_new(true).mode(u32(0600)).open(path.as_path());
-}
+    auto open(const PathBuf& filename, fs::OpenOptions options) const
+        -> rstd::io::Result<fs::File> {
+        if (dir) {
+#if defined(__unix__) || defined(__APPLE__)
+            options.custom_flags(i32(O_NOFOLLOW | O_NONBLOCK));
+#endif
+            return dir->open_file_with(filename.as_path(), options);
+        }
+        return options.open(base.join(filename.as_path()).as_path());
+    }
+    auto erase(const PathBuf& filename) const -> Result<empty> {
+        auto removed = dir ? dir->remove_file(filename.as_path())
+                           : fs::remove_file(base.join(filename.as_path()).as_path());
+        if (removed.is_err() &&
+            removed.as_ref().unwrap_err().kind().code != rstd::io::ErrorKind::NotFound)
+            return Err(disk_error("remove"_str, rstd::move(removed).unwrap_err()));
+        return Ok(empty {});
+    }
+    auto create(const PathBuf& filename) const -> rstd::io::Result<fs::File> {
+        return open(filename, fs::File::options().write(true).create_new(true).mode(u32(0600)));
+    }
+    auto rename(const PathBuf& source, const PathBuf& target) const -> rstd::io::Result<empty> {
+        return dir ? dir->rename(source.as_path(), *dir, target.as_path())
+                   : fs::rename(base.join(source.as_path()).as_path(),
+                                base.join(target.as_path()).as_path());
+    }
+    auto read_regular(const PathBuf& filename, usize maximum) const -> Result<fs::File> {
+        if (! dir) {
+            auto info = rstd_try(fs::symlink_metadata(base.join(filename.as_path()).as_path()),
+                                 disk_error("stat file"_str, rstd::move(_e)));
+            if (! info.is_file()) return Err(Error::CacheMiss());
+        }
+        auto file = rstd_try(open(filename, fs::File::options().read(true)),
+                             disk_error("open file"_str, rstd::move(_e)));
+        auto info = rstd_try(file.metadata(), disk_error("stat open file"_str, rstd::move(_e)));
+        if (! info.is_file() || info.len() > u64(maximum.to_primitive()))
+            return Err(Error::CacheMiss());
+        return Ok(rstd::move(file));
+    }
+    template<class F>
+    auto enumerate(F visit) const -> Result<empty> {
+        if (! dir) {
+            auto files = rstd_try(fs::read_dir(base.as_path()),
+                                  disk_error("enumerate entries"_str, rstd::move(_e)));
+            while (auto file = files.next()) {
+                auto item =
+                    rstd_try(rstd::move(*file), disk_error("enumerate entry"_str, rstd::move(_e)));
+                auto filename = item.file_name();
+                if (auto name = filename.as_os_str().to_str()) rstd_try(visit(*name));
+            }
+            return Ok(empty {});
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        auto directory = rstd_try(dir->open_dir(PathBuf::from("."_str).as_path()),
+                                  disk_error("open enumeration descriptor"_str, rstd::move(_e)));
+        struct OwnedStream {
+            DIR* files;
+            ~OwnedStream() {
+                if (files) (void)::closedir(files);
+            }
+        } stream { ::fdopendir(directory.as_raw_fd()) };
+        if (! stream.files)
+            return Err(disk_error("enumerate entries"_str, rstd::io::Error::last_os_error()));
+        (void)rstd::move(directory).into_raw_fd();
+        for (;;) {
+            errno       = 0;
+            auto* entry = ::readdir(stream.files);
+            if (! entry) {
+                if (errno)
+                    return Err(disk_error("enumerate entry"_str, rstd::io::Error::last_os_error()));
+                return Ok(empty {});
+            }
+            [[unsafe]] {
+                if (auto name = rstd::ffi::CStr::from_ptr(entry->d_name).to_str(); name.is_ok())
+                    rstd_try(visit(*name));
+            }
+        }
+#else
+        return Err(Error::Unsupported("enumeration of an open directory is unavailable"_Str));
+#endif
+    }
+};
 
 auto file_number(ref<str> name, ref<str> prefix) -> Option<u64> {
     auto suffix = name.strip_prefix(prefix);
@@ -103,7 +183,7 @@ struct Retired {
 };
 
 struct DiskIndex {
-    PathBuf                   directory;
+    CacheDirectory            directory;
     DiskCacheOptions          options;
     Option<fs::FileLock>      lock;
     HashMap<u64, Entry>       entries;
@@ -114,7 +194,7 @@ struct DiskIndex {
         next_id { 1 };
 
     auto path(ref<str> kind, u64 id) const -> PathBuf {
-        return directory.join(rstd::format("{}{}", kind, id).as_str());
+        return PathBuf::from(rstd::format("{}{}", kind, id).as_str());
     }
 
     auto ids(const String& key) const -> Vec<u64> {
@@ -137,7 +217,7 @@ struct DiskIndex {
                 ++index;
                 continue;
             }
-            auto removed = erase_file(path(file.prefix, file.file));
+            auto removed = directory.erase(path(file.prefix, file.file));
             if (removed.is_err()) {
                 errors.push(rstd::move(removed).unwrap_err());
                 ++index;
@@ -150,7 +230,7 @@ struct DiskIndex {
     }
 
     auto remove_counted_file(ref<str> prefix, u64 id, u64 length) -> Result<empty> {
-        auto removed = erase_file(path(prefix, id));
+        auto removed = directory.erase(path(prefix, id));
         if (removed.is_err())
             retired.push({ prefix, id, length, Weak<empty>::make() });
         else
@@ -160,7 +240,7 @@ struct DiskIndex {
 
     auto remove(u64 id) -> Result<empty> {
         if (! entries.get(id)) return Ok(empty {});
-        rstd_try(erase_file(path("entry-"_str, id)));
+        rstd_try(directory.erase(path("entry-"_str, id)));
         auto old   = entries.remove(id).unwrap();
         auto group = groups.get_mut(old.value.key);
         for (usize index; index < (*group)->len(); ++index) {
@@ -322,12 +402,12 @@ struct DiskIndex {
         auto stage       = path("stage-"_str, id);
         auto destination = path("entry-"_str, id);
         auto file =
-            rstd_try(create_private(stage), disk_error("create metadata"_str, rstd::move(_e)));
+            rstd_try(directory.create(stage), disk_error("create metadata"_str, rstd::move(_e)));
         auto result = [&]() -> Result<empty> {
             rstd_try(file.write_all(data.as_slice()),
                      disk_error("write metadata"_str, rstd::move(_e)));
             rstd_try(file.sync_all(), disk_error("sync metadata"_str, rstd::move(_e)));
-            return fs::rename(stage.as_path(), destination.as_path()).map_err([](auto error) {
+            return directory.rename(stage, destination).map_err([](auto error) {
                 return disk_error("publish metadata"_str, rstd::move(error));
             });
         }();
@@ -341,24 +421,20 @@ struct DiskIndex {
     }
 
     auto read_file(u64 id, u64 length) const -> Result<fs::File> {
-        auto name = path("body-"_str, id);
-        auto info = rstd_try(fs::symlink_metadata(name.as_path()),
-                             disk_error("stat body"_str, rstd::move(_e)));
-        if (! info.is_file() || info.len() != length) return Err(Error::CacheMiss());
-        return fs::File::open(name.as_path()).map_err([](auto error) {
-            return disk_error("open body"_str, rstd::move(error));
-        });
+        auto file = rstd_try(directory.read_regular(path("body-"_str, id), usize::MAX));
+        auto info = rstd_try(file.metadata(), disk_error("stat body"_str, rstd::move(_e)));
+        if (info.len() != length) return Err(Error::CacheMiss());
+        return Ok(rstd::move(file));
     }
 
     auto restore(u64 id, const PathBuf& sidecar) -> Result<empty> {
-        auto info = rstd_try(fs::symlink_metadata(sidecar.as_path()),
-                             disk_error("stat metadata"_str, rstd::move(_e)));
-        if (! info.is_file() || info.len() > u64(options.max_metadata.to_primitive()))
-            return Err(Error::CacheMiss());
-        auto raw =
-            rstd_try(fs::read(sidecar.as_path()), disk_error("read metadata"_str, rstd::move(_e)));
+        auto    file = rstd_try(directory.read_regular(sidecar, options.max_metadata));
+        Vec<u8> raw;
+        rstd_try(rstd::io::read_to_end_limited(file, raw, options.max_metadata),
+                 disk_error("read metadata"_str, rstd::move(_e)));
         auto value  = rstd_try(disk_format::decode(raw.as_slice()));
-        auto weight = value.length.checked_add(info.len());
+        const auto sidecar_bytes = u64(raw.len().to_primitive());
+        auto       weight        = value.length.checked_add(sidecar_bytes);
         if (value.body != id || ! weight || *weight > u64(options.max_bytes.to_primitive()) ||
             value.key.is_empty())
             return Err(Error::CacheMiss());
@@ -375,33 +451,28 @@ struct DiskIndex {
         auto used = total.checked_add(*weight);
         if (! used) return Err(Error::Capacity());
         total = *used;
-        insert(id, Entry { rstd::move(value), info.len(), {}, id, false });
+        insert(id, Entry { rstd::move(value), sidecar_bytes, {}, id, false });
         return Ok(empty {});
     }
 
     auto recover() -> Result<empty> {
-        auto     files = rstd_try(fs::read_dir(directory.as_path()),
-                                  disk_error("enumerate entries"_str, rstd::move(_e)));
         Vec<u64> bodies;
-        while (auto file = files.next()) {
-            auto item =
-                rstd_try(rstd::move(*file), disk_error("enumerate entry"_str, rstd::move(_e)));
-            auto filename = item.file_name();
-            auto name     = filename.as_os_str().to_str();
-            if (! name) continue;
-            if (auto id = file_number(*name, "entry-"_str)) {
+        rstd_try(directory.enumerate([&](ref<str> name) -> Result<empty> {
+            if (auto id = file_number(name, "entry-"_str)) {
                 next_id     = rstd::cmp::max(next_id, *id + u64(1));
-                auto result = restore(*id, item.path());
-                if (result.is_err()) rstd_try(erase_file(item.path()));
-            } else if (auto id = file_number(*name, "body-"_str)) {
+                const auto file   = PathBuf::from(name);
+                auto       result = restore(*id, file);
+                if (result.is_err()) rstd_try(directory.erase(file));
+            } else if (auto id = file_number(name, "body-"_str)) {
                 next_id = rstd::cmp::max(next_id, *id + u64(1));
                 bodies.push(u64(*id));
-            } else if (file_number(*name, "part-"_str) || file_number(*name, "stage-"_str)) {
-                rstd_try(erase_file(item.path()));
+            } else if (file_number(name, "part-"_str) || file_number(name, "stage-"_str)) {
+                rstd_try(directory.erase(PathBuf::from(name)));
             }
-        }
+            return Ok(empty {});
+        }));
         for (auto id : bodies)
-            if (! entries.get(id)) rstd_try(erase_file(path("body-"_str, id)));
+            if (! entries.get(id)) rstd_try(directory.erase(path("body-"_str, id)));
         clock = next_id;
         return make_room(u64());
     }
@@ -590,7 +661,7 @@ auto commit_pending(DiskCacheState&           cache,
     rstd_try(cache_available(cache, stop));
     auto source      = index->path("part-"_str, id);
     auto destination = index->path("body-"_str, id);
-    rstd_try(fs::rename(source.as_path(), destination.as_path()),
+    rstd_try(index->directory.rename(source, destination),
              disk_error("publish body"_str, rstd::move(_e)));
     auto published = index->publish_sidecar(id, data);
     if (published.is_err()) {
@@ -709,6 +780,42 @@ DiskCache::DiskCache(DiskCache&&) noexcept                    = default;
 auto DiskCache::operator=(DiskCache&&) noexcept -> DiskCache& = default;
 DiskCache::~DiskCache()                                       = default;
 
+auto open_disk_index(RuntimeHandle runtime, CacheDirectory directory, DiskCacheOptions options)
+    -> Result<Arc<DiskCacheState>> {
+    if (options.max_metadata == usize())
+        return Err(Error::InvalidOptions("invalid disk cache capacity"_Str));
+    auto file = rstd_try(
+        directory.open(PathBuf::from("lock"_str),
+                       fs::File::options().read(true).write(true).create(true).mode(u32(0600))),
+        disk_error("open directory lock"_str, rstd::move(_e)));
+    auto locked = rstd_try(fs::FileLock::try_acquire(rstd::move(file), fs::FileLockMode::Exclusive),
+                           disk_error("lock directory"_str, rstd::move(_e)));
+    if (! locked) return Err(Error::Busy());
+    DiskIndex index { rstd::move(directory), options, rstd::move(locked) };
+    rstd_try(index.recover());
+    return Ok(Arc<DiskCacheState>::make(rstd::move(runtime), rstd::move(index)));
+}
+
+auto DiskCache::open(RuntimeHandle runtime, fs::Dir directory, DiskCacheOptions options)
+    -> coro<Result<DiskCache>> {
+#if defined(__unix__) || defined(__APPLE__)
+    return disk_run(
+        runtime.clone(),
+        [runtime = runtime.clone(), directory = rstd::move(directory), options]() mutable {
+            return open_disk_index(
+                       rstd::move(runtime), { {}, Some(rstd::move(directory)) }, options)
+                .map([](Arc<DiskCacheState> state) {
+                    return DiskCache(rstd::move(state));
+                });
+        });
+#else
+    (void)runtime;
+    (void)directory;
+    (void)options;
+    co_return Err(Error::Unsupported("enumeration of an open directory is unavailable"_Str));
+#endif
+}
+
 auto DiskCache::open(RuntimeHandle runtime, PathBuf directory, DiskCacheOptions options)
     -> coro<Result<DiskCache>> {
     return disk_run(
@@ -716,22 +823,19 @@ auto DiskCache::open(RuntimeHandle runtime, PathBuf directory, DiskCacheOptions 
         [runtime   = runtime.clone(),
          directory = rstd::move(directory),
          options]() mutable -> Result<DiskCache> {
-            if (options.max_metadata == usize())
-                return Err(Error::InvalidOptions("invalid disk cache capacity"_Str));
             rstd_try(fs::create_dir_all(directory.as_path()),
                      disk_error("create directory"_str, rstd::move(_e)));
-            auto name = directory.join("lock"_str);
-            auto file = rstd_try(
-                fs::File::options().read(true).write(true).create(true).mode(u32(0600)).open(
-                    name.as_path()),
-                disk_error("open directory lock"_str, rstd::move(_e)));
-            auto locked =
-                rstd_try(fs::FileLock::try_acquire(rstd::move(file), fs::FileLockMode::Exclusive),
-                         disk_error("lock directory"_str, rstd::move(_e)));
-            if (! locked) return Err(Error::Busy());
-            DiskIndex index { rstd::move(directory), options, rstd::move(locked) };
-            rstd_try(index.recover());
-            return Ok(DiskCache(Arc<DiskCacheState>::make(rstd::move(runtime), rstd::move(index))));
+#if defined(__unix__) || defined(__APPLE__)
+            auto root   = rstd_try(fs::Dir::open(directory.as_path()),
+                                   disk_error("open directory"_str, rstd::move(_e)));
+            auto source = CacheDirectory { {}, Some(rstd::move(root)) };
+#else
+            auto source = CacheDirectory { rstd::move(directory), None() };
+#endif
+            return open_disk_index(rstd::move(runtime), rstd::move(source), options)
+                .map([](Arc<DiskCacheState> state) {
+                    return DiskCache(rstd::move(state));
+                });
         });
 }
 
@@ -741,6 +845,20 @@ auto DiskCache::clone() const -> DiskCache {
 
 auto DiskCache::store() const -> Arc<rstd::dyn<CacheStore>> {
     return Arc<rstd::dyn<CacheStore>>::make(clone());
+}
+
+auto invalidate_body(Arc<DiskCacheState> state, u64 id, u64 checksum) -> coro<Result<bool>> {
+    auto runtime = state->runtime.clone();
+    return disk_run(rstd::move(runtime),
+                    [state = rstd::move(state), id, checksum]() -> Result<bool> {
+                        auto index = state->index.lock().unwrap();
+                        rstd_try(cache_available(*state));
+                        auto entry = index->entries.get(id);
+                        // Successful validation can update the metadata revision without replacing the body.
+                        if (! entry || (*entry)->value.checksum != checksum) return Ok(false);
+                        rstd_try(index->remove(id));
+                        return Ok(true);
+                    });
 }
 
 auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Result<CacheLookup>> {
@@ -786,7 +904,11 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
                                                                    item.pins.clone() });
                 result.candidates.push(CacheEntry(
                     id,
-                    Arc<rstd::dyn<CacheSnapshot>>::make(DiskSnapshot { rstd::move(snapshot) })));
+                    Arc<rstd::dyn<CacheSnapshot>>::make(DiskSnapshot { rstd::move(snapshot) }),
+                    Some(Arc<rstd::dyn<Fn<coro<Result<bool>>()>>>::make(
+                        [state = state.clone(), id, checksum = item.value.checksum] {
+                            return invalidate_body(state.clone(), id, checksum);
+                        }))));
             }
             return Ok(rstd::move(result));
         });
@@ -815,7 +937,7 @@ auto DiskCache::begin_write(CacheWriteSpec spec, TransferContext context) const
             (void)index->clean_pending();
             if (index->next_id == u64::MAX) return Err(Error::Capacity());
             auto id          = index->next_id++;
-            auto file        = rstd_try(create_private(index->path("part-"_str, id)),
+            auto file        = rstd_try(index->directory.create(index->path("part-"_str, id)),
                                         disk_error("create body"_str, rstd::move(_e)));
             auto write_state = Arc<Atomic<WriteState>>::make(WriteState::Active);
             index->pending.insert(id,

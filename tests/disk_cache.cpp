@@ -45,11 +45,12 @@ auto open_session(RuntimeHandle          runtime,
     co_return Session { rstd::move(engine), rstd::move(client), rstd::move(cache) };
 }
 
-auto get(http::Client& client,
-         u16           port,
-         ref<str>      path,
-         ref<str>      variant   = ""_str,
-         ref<str>      partition = ""_str) -> coro<rstd::tuple<String, http::CacheObservation>> {
+auto get(http::Client&        client,
+         u16                  port,
+         ref<str>             path,
+         ref<str>             variant   = ""_str,
+         ref<str>             partition = ""_str,
+         http::ExecuteOptions options   = {}) -> coro<rstd::tuple<String, http::CacheObservation>> {
     auto                   url = rstd::format("http://127.0.0.1:{}{}", port, path);
     http::ExecutionRequest request { { lihttpto::Url::parse_http(url.as_str()).unwrap(),
                                        lihttpto::Method::parse("GET"_str).unwrap(),
@@ -57,11 +58,12 @@ auto get(http::Client& client,
                                      http::UploadPlan::empty() };
     if (! variant.is_empty()) request.parts.headers.add("X-Variant"_str, variant).unwrap();
     http::ExecutionObserver observer;
-    http::ExecuteOptions    options;
     options.report    = Some(observer.clone());
     options.partition = String::make(partition);
     auto transfer     = client.execute(rstd::move(request), rstd::move(options)).unwrap();
-    auto response     = (co_await transfer.output()).unwrap();
+    auto output       = co_await transfer.output();
+    if (output.is_err()) rstd::panic { "GET {} failed: {}", path, output.as_ref().unwrap_err() };
+    auto response = rstd::move(output).unwrap();
     EXPECT_EQ(response.head.status.value(), u16(200));
     Vec<u8> body;
     while (auto next = (co_await response.body.next()).unwrap())
@@ -78,7 +80,7 @@ auto content(ref<str> text, ref<str> policy = "max-age=600"_str) -> liserveto::R
 }
 
 struct Calls {
-    usize fresh {}, vary {}, unchanged {}, conditional {}, no_store {};
+    usize fresh {}, vary {}, unchanged {}, conditional {}, no_store {}, redirect {};
 };
 
 auto respond(liserveto::Request request, Calls& calls) -> coro<liserveto::ResponseResult> {
@@ -94,7 +96,7 @@ auto respond(liserveto::Request request, Calls& calls) -> coro<liserveto::Respon
         response.head.headers.add("Vary"_str, "X-Variant"_str).unwrap();
         co_return Ok(rstd::move(response));
     }
-    if (path == "/unchanged"_str) {
+    if (path == "/unchanged"_str || path == "/private-after-validation"_str) {
         ++calls.unchanged;
         auto tag = lihttpto::header_text(request.head().headers, "If-None-Match"_str);
         if (tag == Some("\"cover-v1\""_str)) {
@@ -103,10 +105,20 @@ auto respond(liserveto::Request request, Calls& calls) -> coro<liserveto::Respon
             response.head.status = lihttpto::StatusCode::make(u16(304)).unwrap();
             response.head.headers.add("Cache-Control"_str, "max-age=600"_str).unwrap();
             response.head.headers.add("ETag"_str, "\"cover-v1\""_str).unwrap();
+            if (path == "/private-after-validation"_str) {
+                response.head.headers.add("X-Private"_str, "1"_str).unwrap();
+            }
             co_return Ok(rstd::move(response));
         }
         auto response = content("validated body"_str, "no-cache"_str);
         response.head.headers.add("ETag"_str, "\"cover-v1\""_str).unwrap();
+        co_return Ok(rstd::move(response));
+    }
+    if (path == "/redirect"_str) {
+        ++calls.redirect;
+        auto response        = content("redirect"_str);
+        response.head.status = lihttpto::StatusCode::make(u16(308)).unwrap();
+        response.head.headers.add("Location"_str, "/fresh"_str).unwrap();
         co_return Ok(rstd::move(response));
     }
     ++calls.no_store;
@@ -147,6 +159,191 @@ auto begin(http::DiskCache& store, const http::CacheKey& key, TransferContext& c
     co_return (co_await store.begin_write(write_spec(key, generation), context.clone())).unwrap();
 }
 } // namespace
+
+struct PublicStill {
+    auto admit(const http::CacheAdmissionContext& context) const -> bool {
+        return context.response.status.value() == u16(200) &&
+               ! context.response.headers.contains("Vary"_str) &&
+               ! (context.wire_response &&
+                  context.wire_response->headers.contains("X-Private"_str));
+    }
+};
+
+namespace rstd
+{
+template<>
+struct Impl<http::CacheAdmission, PublicStill> : ImplBase<PublicStill> {
+    auto admit(const http::CacheAdmissionContext& context) const -> bool {
+        return this->self().admit(context);
+    }
+};
+} // namespace rstd
+
+TEST(HttpDiskCache, DefersPublicationAndInvalidatesOnlyDeliveredBody) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto       scratch  = rstd::fs::TempDir::make("lifetchto-cache-receipt"_str).unwrap();
+        auto       listener = TcpListener::bind(SocketAddr::ipv4_loopback(u16())).unwrap();
+        const auto port     = listener.local_addr().unwrap().port();
+        auto       shutdown = liserveto::Shutdown::make().unwrap();
+        Calls      calls;
+        auto       endpoint = liserveto::Endpoint::make([&calls](liserveto::Request request) {
+            return respond(rstd::move(request), calls);
+        });
+        auto       server   = runtime.handle().spawn(
+            liserveto::serve(rstd::move(listener),
+                             Arc<liserveto::Endpoint>::make(rstd::move(endpoint)),
+                             shutdown.clone()));
+        auto session      = co_await open_session(runtime.handle(), PathBuf::from(scratch.path()));
+        auto with_receipt = [](const http::CacheReceipt& receipt) -> http::ExecuteOptions {
+            http::ExecutionPolicy policy;
+            policy.cache    = http::CacheMode::Default;
+            policy.redirect = Some(http::RedirectPolicy {});
+            return { .policy = Some(rstd::move(policy)),
+                     .cache_admission =
+                         Some(Arc<rstd::dyn<http::CacheAdmission>>::make(PublicStill {})),
+                     .cache_after_redirect = false,
+                     .cache_receipt        = Some(receipt.clone()) };
+        };
+
+        http::CacheReceipt unvalidated;
+        auto               pending =
+            co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(unvalidated));
+        EXPECT_FALSE(pending.get<1>().from_cache());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().published_bytes, u64());
+        EXPECT_GT((co_await session.cache.usage()).unwrap().pending_bytes, u64());
+        EXPECT_TRUE((co_await unvalidated.confirm()).unwrap());
+        EXPECT_FALSE((co_await unvalidated.confirm()).unwrap());
+
+        http::CacheReceipt old_hit;
+        auto hit = co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(old_hit));
+        EXPECT_TRUE(hit.get<1>().from_cache());
+        EXPECT_EQ(calls.fresh, usize(1));
+        EXPECT_GT(*hit.get<1>().fresh_until, http::cache_now());
+
+        http::CacheReceipt update;
+        auto               refresh = with_receipt(update);
+        refresh.policy->cache      = http::CacheMode::Revalidate;
+        auto refreshed =
+            co_await get(session.client, port, "/fresh"_str, {}, {}, rstd::move(refresh));
+        EXPECT_FALSE(refreshed.get<1>().from_cache());
+        EXPECT_TRUE((co_await update.confirm()).unwrap());
+        EXPECT_FALSE((co_await old_hit.invalidate()).unwrap());
+        http::CacheReceipt current_hit;
+        auto               current =
+            co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(current_hit));
+        EXPECT_TRUE(current.get<1>().from_cache());
+        EXPECT_TRUE((co_await current_hit.invalidate()).unwrap());
+
+        http::CacheReceipt cleared;
+        (void)co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(cleared));
+        (co_await session.cache.clear()).unwrap();
+        EXPECT_FALSE((co_await cleared.confirm()).unwrap());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+
+        http::CacheReceipt aborted;
+        (void)co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(aborted));
+        aborted.request_abort();
+        EXPECT_FALSE((co_await aborted.confirm()).unwrap());
+
+        http::CacheReceipt disabled;
+        (void)co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(disabled));
+        (co_await session.cache.set_maximum(usize())).unwrap();
+        (co_await session.cache.set_maximum(http::DiskCacheOptions {}.max_bytes)).unwrap();
+        EXPECT_FALSE((co_await disabled.confirm()).unwrap());
+
+        http::CacheReceipt vary;
+        (void)co_await get(session.client, port, "/vary"_str, "test"_str, {}, with_receipt(vary));
+        EXPECT_FALSE((co_await vary.confirm()).unwrap());
+        http::CacheReceipt redirect;
+        auto               redirected =
+            co_await get(session.client, port, "/redirect"_str, {}, {}, with_receipt(redirect));
+        EXPECT_FALSE(redirected.get<1>().from_cache());
+        EXPECT_EQ(redirected.get<0>().as_str(), "fresh"_str);
+        EXPECT_FALSE((co_await redirect.confirm()).unwrap());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+        (void)co_await get(session.client, port, "/fresh"_str);
+        const auto         fresh_before_redirect = calls.fresh;
+        http::CacheReceipt bypass_warm_target;
+        auto               warm_target = co_await get(
+            session.client, port, "/redirect"_str, {}, {}, with_receipt(bypass_warm_target));
+        EXPECT_FALSE(warm_target.get<1>().from_cache());
+        EXPECT_EQ(calls.fresh, fresh_before_redirect + usize(1));
+        EXPECT_FALSE((co_await bypass_warm_target.confirm()).unwrap());
+        http::CacheReceipt held_hit;
+        EXPECT_TRUE(
+            (co_await get(session.client, port, "/fresh"_str, {}, {}, with_receipt(held_hit)))
+                .get<1>()
+                .from_cache());
+        (co_await session.cache.clear()).unwrap();
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+
+        http::CacheReceipt cold;
+        (void)co_await get(session.client, port, "/unchanged"_str, {}, {}, with_receipt(cold));
+        EXPECT_TRUE((co_await cold.confirm()).unwrap());
+        http::CacheReceipt validates;
+        auto               validated =
+            co_await get(session.client, port, "/unchanged"_str, {}, {}, with_receipt(validates));
+        EXPECT_EQ(validated.get<1>().validation, http::CacheValidation::Confirmed);
+        EXPECT_TRUE((co_await validates.invalidate()).unwrap());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+
+        http::CacheReceipt before_private;
+        (void)co_await get(session.client,
+                           port,
+                           "/private-after-validation"_str,
+                           {},
+                           {},
+                           with_receipt(before_private));
+        EXPECT_TRUE((co_await before_private.confirm()).unwrap());
+        http::CacheReceipt private_validation;
+        auto               private_response = co_await get(session.client,
+                                                           port,
+                                                           "/private-after-validation"_str,
+                                                           {},
+                                                           {},
+                                                           with_receipt(private_validation));
+        EXPECT_EQ(private_response.get<1>().validation, http::CacheValidation::Confirmed);
+        EXPECT_FALSE(private_response.get<1>().fresh_until.is_some());
+        EXPECT_FALSE((co_await private_validation.invalidate()).unwrap());
+        EXPECT_EQ((co_await session.cache.usage()).unwrap().total_bytes(), u64());
+
+        co_await session.close();
+        (void)shutdown.request_stop();
+        EXPECT_TRUE((co_await rstd::move(server)).unwrap().is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(HttpDiskCache, RecoversAndLocksTheOpenedDirectory) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = rstd::fs::TempDir::make("lifetchto-cache-open-dir"_str).unwrap();
+        auto root    = PathBuf::from(scratch.path());
+        auto before  = root.join("before"_str);
+        auto after   = root.join("after"_str);
+        rstd::fs::create_dir(before.as_path()).unwrap();
+        auto held = rstd::fs::Dir::open(before.as_path()).unwrap();
+        rstd::fs::rename(before.as_path(), after.as_path()).unwrap();
+        rstd::fs::create_dir(before.as_path()).unwrap();
+        auto decoy     = before.join("part-99"_str);
+        auto abandoned = after.join("part-99"_str);
+        rstd::fs::write(decoy.as_path(), "keep"_str.as_bytes()).unwrap();
+        rstd::fs::write(abandoned.as_path(), "remove"_str.as_bytes()).unwrap();
+
+        auto cache = (co_await http::DiskCache::open(runtime.handle(), rstd::move(held))).unwrap();
+        EXPECT_TRUE(rstd::fs::metadata(after.join("lock"_str).as_path()).is_ok());
+        EXPECT_TRUE(rstd::fs::metadata(before.join("lock"_str).as_path()).is_err());
+        EXPECT_TRUE(rstd::fs::metadata(decoy.as_path()).is_ok());
+        EXPECT_TRUE(rstd::fs::metadata(abandoned.as_path()).is_err());
+        EXPECT_TRUE((co_await cache.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+#endif
 
 TEST(HttpDiskCache, ReopensFreshAndRevalidatesWithoutMixingVariantsOrPartitions) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();

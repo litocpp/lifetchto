@@ -4,6 +4,94 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 namespace lifetchto::http
 {
+struct DeferredCacheWrite {
+    Arc<CacheWriter>  writer;
+    TransferContext   context;
+    lihttpto::Headers trailers;
+};
+struct CacheReceiptFields {
+    Option<DeferredCacheWrite>                       pending;
+    Option<Arc<rstd::dyn<Fn<coro<Result<bool>>()>>>> hit;
+    Option<Arc<CacheWriter>>                         in_use;
+    bool                                             aborted {};
+};
+struct CacheReceiptState {
+    rstd::sync::Mutex<CacheReceiptFields> fields { CacheReceiptFields {} };
+};
+struct CacheReceiptAccess {
+    static auto defer(const CacheReceipt& receipt, DeferredCacheWrite write) -> bool {
+        auto f = receipt.state_->fields.lock().unwrap();
+        if (f->aborted || f->pending || f->hit) return false;
+        f->pending = Some(rstd::move(write));
+        return true;
+    }
+    static void set_hit(const CacheReceipt& receipt, const CacheEntry& hit) {
+        auto f = receipt.state_->fields.lock().unwrap();
+        if (! f->aborted && ! f->pending) f->hit = hit.invalidator_.clone();
+    }
+};
+namespace
+{
+struct Confirmation {
+    Arc<CacheReceiptState> state;
+    ~Confirmation() {
+        auto f = state->fields.lock().unwrap();
+        if (f->in_use) (*f->in_use)->request_abort();
+        f->in_use = None();
+    }
+};
+auto confirm_cache_receipt(Arc<CacheReceiptState> state) -> coro<Result<bool>> {
+    auto pending = [&] {
+        auto f = state->fields.lock().unwrap();
+        if (f->pending) f->in_use = Some(f->pending->writer.clone());
+        return f->pending.take();
+    }();
+    if (! pending) co_return Ok(false);
+    Confirmation completion { state.clone() };
+    auto         completed = co_await pending->context.control().wait();
+    if (completed->logical.result.is_err() || pending->context.cancellation().is_canceled() ||
+        state->fields.lock().unwrap()->aborted) {
+        (void)co_await pending->writer->abort();
+        co_return Ok(false);
+    }
+    auto outcome =
+        co_await pending->writer->commit(rstd::move(pending->trailers), pending->context.clone());
+    if (outcome.is_err() || *outcome == CommitResult::Conflict)
+        (void)co_await pending->writer->abort();
+    co_return rstd::move(outcome).map([](CommitResult result) {
+        return result == CommitResult::Published;
+    });
+}
+auto invalidate_cache_receipt(Arc<CacheReceiptState> state) -> coro<Result<bool>> {
+    auto hit = state->fields.lock().unwrap()->hit.take();
+    if (! hit) co_return Ok(false);
+    co_return co_await (**hit)();
+}
+} // namespace
+CacheReceipt::CacheReceipt(Arc<CacheReceiptState> state): state_(rstd::move(state)) {
+}
+CacheReceipt::CacheReceipt(): state_(Arc<CacheReceiptState>::make()) {
+}
+CacheReceipt::CacheReceipt(CacheReceipt&&)                    = default;
+auto CacheReceipt::operator=(CacheReceipt&&) -> CacheReceipt& = default;
+CacheReceipt::~CacheReceipt()                                 = default;
+auto CacheReceipt::clone() const -> CacheReceipt {
+    return CacheReceipt(state_.clone());
+}
+auto CacheReceipt::confirm() const -> coro<Result<bool>> {
+    return confirm_cache_receipt(state_.clone());
+}
+auto CacheReceipt::invalidate() const -> coro<Result<bool>> {
+    return invalidate_cache_receipt(state_.clone());
+}
+void CacheReceipt::request_abort() const {
+    auto f     = state_->fields.lock().unwrap();
+    f->aborted = true;
+    if (f->pending) f->pending->writer->request_abort();
+    if (f->in_use) (*f->in_use)->request_abort();
+    f->pending = None();
+    f->hit     = None();
+}
 auto observe(Arc<ExecutionObserverState> state) -> coro<Result<ExecutionReport>> {
     Option<TransferControl> control;
     {
@@ -302,7 +390,7 @@ auto decide_retry(const RetryPolicy&            policy,
     return Ok(RetryDecision { retry, *delay });
 }
 struct TapFields {
-    bool active { true }, canceled {}, attempt_failed {}, store_failed {};
+    bool active { true }, canceled {}, attempt_failed {}, store_failed {}, handed_off {};
 };
 struct TapState {
     ResponseBody                 body;
@@ -310,17 +398,20 @@ struct TapState {
     TransferControl              attempt;
     TransferContext              context;
     StoreFailure                 failure;
+    Option<CacheReceipt>         receipt;
     rstd::sync::Mutex<TapFields> fields { TapFields {} };
-    TapState(ResponseBody    body,
-             CacheWriter     writer,
-             TransferControl attempt,
-             TransferContext context,
-             StoreFailure    failure)
+    TapState(ResponseBody         body,
+             CacheWriter          writer,
+             TransferControl      attempt,
+             TransferContext      context,
+             StoreFailure         failure,
+             Option<CacheReceipt> receipt)
         : body(rstd::move(body)),
           writer(Arc<CacheWriter>::make(rstd::move(writer))),
           attempt(rstd::move(attempt)),
           context(rstd::move(context)),
-          failure(failure) {}
+          failure(failure),
+          receipt(rstd::move(receipt)) {}
 };
 auto tap_next(Arc<TapState> state) -> coro<Result<Option<Bytes>>> {
     auto result = co_await state->body.next();
@@ -368,6 +459,17 @@ auto tap_next(Arc<TapState> state) -> coro<Result<Option<Bytes>>> {
         }
         auto stored_trailers = trailers->is_some() ? lihttpto::cache_response_headers(**trailers)
                                                    : lihttpto::Headers {};
+        if (state->receipt) {
+            auto f    = state->fields.lock().unwrap();
+            f->active = false;
+            f->handed_off =
+                ! f->canceled &&
+                CacheReceiptAccess::defer(
+                    *state->receipt,
+                    { state->writer.clone(), state->context.clone(), rstd::move(stored_trailers) });
+            if (! f->handed_off) state->writer->request_abort();
+            co_return rstd::move(result);
+        }
         auto committed =
             co_await state->writer->commit(rstd::move(stored_trailers), state->context.clone());
         {
@@ -392,17 +494,24 @@ struct TapSource {
             auto f      = state->fields.lock().unwrap();
             f->canceled = true;
             f->active   = false;
+            if (! f->handed_off) state->writer->request_abort();
         }
-        state->writer->request_abort();
         state->body.cancel();
     }
     auto close() const -> coro<Result<empty>> {
         (void)co_await state->body.close();
         auto       closed  = state->body.take_close_result();
-        auto       aborted = co_await state->writer->abort();
         Vec<Error> errors;
         if (closed.is_some() && closed->is_err()) errors.push(rstd::move(*closed).unwrap_err());
-        if (aborted.is_err()) errors.push(rstd::move(aborted).unwrap_err());
+        bool handed_off;
+        {
+            auto f     = state->fields.lock().unwrap();
+            handed_off = f->handed_off;
+        }
+        if (! handed_off) {
+            auto aborted = co_await state->writer->abort();
+            if (aborted.is_err()) errors.push(rstd::move(aborted).unwrap_err());
+        }
         co_return collect_errors(rstd::move(errors));
     }
 };
@@ -475,7 +584,17 @@ struct CachedHop {
     i64                    age;
     ResponseBody           body;
     bool                   validated {};
+    Option<i64>            fresh_until;
+    Option<CacheEntry>     hit;
 };
+auto freshness_deadline(const lihttpto::CachePolicy&  policy,
+                        i64                           now,
+                        const lihttpto::CacheControl& request) -> Option<i64> {
+    if (! policy.fresh(now, request)) return None();
+    auto limit = policy.lifetime();
+    if (request.max_age) limit = rstd::cmp::min(limit, *request.max_age);
+    return now.checked_add(limit - policy.age(now));
+}
 struct EmptyResponseSource {
     auto next() const -> coro<Result<Option<Bytes>>> { co_return Ok(None()); }
     auto trailers() const -> Result<Option<lihttpto::Headers>> { return Ok(None()); }
@@ -556,7 +675,8 @@ auto cached_response(const Arc<LogicalState>&      state,
                      i64                           age,
                      ResponseBody                  body,
                      bool                          validated,
-                     bool                          reached_network) -> coro<ProtocolCompletion> {
+                     bool                          reached_network,
+                     Option<i64>                   fresh_until) -> coro<ProtocolCompletion> {
     head.headers.set("Age"_str, rstd::format("{}", age).as_str()).unwrap();
     co_return co_await publish_response(
         state,
@@ -566,7 +686,8 @@ auto cached_response(const Arc<LogicalState>&      state,
           rstd::move(body),
           { CacheOrigin::Store,
             reached_network ? NetworkAccess::Confirmed : NetworkAccess::None,
-            validated ? CacheValidation::Confirmed : CacheValidation::NotPerformed } });
+            validated ? CacheValidation::Confirmed : CacheValidation::NotPerformed,
+            fresh_until } });
 }
 auto only_if_cached_miss(const Arc<LogicalState>&      state,
                          TransferContext               context,
@@ -604,7 +725,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
     Option<PreparedExchange> prepared_hop;
     Option<CacheKey>         hop_key;
     Option<CacheEntry>       cached;
-    Option<u64>              replacing;
+    Option<CacheEntry>       replacing;
     Option<CachedHop>        cached_hop;
     u64                      generation {};
     bool                     cache_writable {}, eligible {}, recover_cache {}, reached_network {};
@@ -659,6 +780,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 co_await follow_redirect(rstd::move(**redirect));
                 continue;
             }
+            if (state->options.cache_receipt && response.hit)
+                CacheReceiptAccess::set_hit(*state->options.cache_receipt, *response.hit);
             co_return co_await cached_response(state,
                                                context.clone(),
                                                rstd::move(output),
@@ -666,7 +789,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                                response.age,
                                                rstd::move(response.body),
                                                response.validated,
-                                               reached_network);
+                                               reached_network,
+                                               response.fresh_until);
         }
         if (cookies.is_some() && ! manual_cookie) {
             auto selected = (*cookies)->select(request.parts.url, cache_now());
@@ -722,6 +846,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             auto  request_cache = lihttpto::CacheControl::parse(request.parts.headers);
             bool  store_enabled = store.is_some() && state->policy.cache != CacheMode::Disabled &&
                                   state->policy.cache != CacheMode::Bypass &&
+                                  (state->options.cache_after_redirect || redirects == usize()) &&
                                   (! client->config.persistent_cache_scope || key.persistent_scope);
             const bool only_cached = store_enabled && request_cache.only_if_cached;
             eligible       = store_enabled &&
@@ -742,6 +867,14 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                     if (! recover_cache) {
                         for (const auto& entry : lookup->candidates) {
                             const auto& metadata = entry.metadata();
+                            const auto  status   = metadata.head.status.value();
+                            if (! state->options.cache_after_redirect && status >= u16(300) &&
+                                status < u16(400))
+                                continue;
+                            if (state->options.cache_admission &&
+                                ! (*state->options.cache_admission)
+                                      ->admit({ request.parts, metadata.head, metadata.policy }))
+                                continue;
                             if (metadata.policy.matches_request([&](ref<str> name) {
                                     return equal_fields(
                                         request.parts.headers, metadata.request.headers, name);
@@ -761,17 +894,20 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                     metadata.policy.accepts_stale(now, request_cache, heuristic)) {
                     auto body = co_await cached->open(context.clone());
                     if (body.is_ok()) {
-                        cached_hop = Some(CachedHop { metadata.head.clone(),
-                                                      metadata.policy.age(now),
-                                                      rstd::move(body).unwrap() });
+                        cached_hop = Some(
+                            CachedHop { metadata.head.clone(),
+                                        metadata.policy.age(now),
+                                        rstd::move(body).unwrap(),
+                                        false,
+                                        freshness_deadline(metadata.policy, now, request_cache),
+                                        Some(cached->clone()) });
                         continue;
                     }
                     if (client->config.store_failure == StoreFailure::Fail ||
                         context.cancellation().is_canceled())
                         co_return ProtocolCompletion { Err(rstd::move(body).unwrap_err()),
                                                        RemoteOutcome::NotApplicable };
-                    replacing = Some(cached->id());
-                    cached    = None();
+                    replacing = cached.take();
                 }
             }
             if (store.is_some() && state->policy.cache == CacheMode::OnlyIfCached)
@@ -780,7 +916,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             if (only_cached)
                 co_return co_await only_if_cached_miss(state, context.clone(), rstd::move(output));
             if (cached.is_some()) {
-                replacing        = Some(cached->id());
+                replacing        = Some(cached->clone());
                 auto fields      = cached->metadata().policy.fields.clone();
                 auto conditional = request.parts.clone();
                 bool validate {};
@@ -919,7 +1055,12 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                     co_return ProtocolCompletion { Err(rstd::move(opened).unwrap_err()), remote };
             }
             if (body.is_none()) {
-                auto removed = co_await (*store)->invalidate(cache_target(key), context.clone());
+                auto removed =
+                    state->options.cache_admission || state->options.cache_receipt
+                        ? (co_await cached->invalidate()).map([](bool) {
+                              return empty {};
+                          })
+                        : co_await (*store)->invalidate(cache_target(key), context.clone());
                 if (removed.is_err() && client->config.store_failure == StoreFailure::Fail)
                     co_return ProtocolCompletion { Err(rstd::move(removed).unwrap_err()), remote };
                 recover_cache = true;
@@ -940,17 +1081,37 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             metadata.variant = variant_key(metadata.policy.fields, metadata.request.headers);
             auto head        = metadata.head.clone();
             auto age         = metadata.policy.age(received);
-            if (metadata.policy.fields.reusable && ! head.headers.contains("set-cookie"_str)) {
+            const bool admitted =
+                ! state->options.cache_admission ||
+                (*state->options.cache_admission)
+                    ->admit({ request.parts, head, metadata.policy, &message.head });
+            auto fresh_until =
+                admitted ? freshness_deadline(metadata.policy,
+                                              received,
+                                              lihttpto::CacheControl::parse(request.parts.headers))
+                         : None<i64>();
+            if (admitted && metadata.policy.fields.reusable &&
+                ! head.headers.contains("set-cookie"_str)) {
                 auto updated = co_await (*store)->update(
                     cached->id(), generation, rstd::move(metadata), context.clone());
                 if (updated.is_err() && client->config.store_failure == StoreFailure::Fail)
                     co_return ProtocolCompletion { Err(rstd::move(updated).unwrap_err()), remote };
             } else {
-                auto removed = co_await (*store)->invalidate(cache_target(key), context.clone());
+                auto removed =
+                    state->options.cache_admission || state->options.cache_receipt
+                        ? (co_await cached->invalidate()).map([](bool) {
+                              return empty {};
+                          })
+                        : co_await (*store)->invalidate(cache_target(key), context.clone());
                 if (removed.is_err() && client->config.store_failure == StoreFailure::Fail)
                     co_return ProtocolCompletion { Err(rstd::move(removed).unwrap_err()), remote };
             }
-            cached_hop = Some(CachedHop { rstd::move(head), age, rstd::move(body).unwrap(), true });
+            cached_hop = Some(CachedHop { rstd::move(head),
+                                          age,
+                                          rstd::move(body).unwrap(),
+                                          true,
+                                          fresh_until,
+                                          admitted ? Some(cached->clone()) : None<CacheEntry>() });
             continue;
         }
         auto redirect =
@@ -995,6 +1156,18 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             }
         }
         Option<Arc<TapState>> cache_tap;
+        const auto            received = cache_now();
+        const auto            origin_policy =
+            lihttpto::CachePolicy::make(message.head.headers, requested, received);
+        const bool admitted =
+            (! state->options.cache_admission ||
+             (*state->options.cache_admission)
+                 ->admit({ request.parts, message.head, origin_policy, &message.head })) &&
+            (state->options.cache_after_redirect ||
+             (redirects == usize() && ! redirect->is_some()));
+        if (admitted && ! redirect->is_some())
+            message.cache.fresh_until = freshness_deadline(
+                origin_policy, received, lihttpto::CacheControl::parse(request.parts.headers));
         if (eligible && cache_writable) {
             const auto& received_headers = message.head.headers;
             auto        headers          = lihttpto::cache_response_headers(received_headers);
@@ -1006,9 +1179,9 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                  ! headers.contains("content-encoding"_str)) ||
                 (received_headers.contains("location"_str) && ! headers.contains("location"_str)) ||
                 (received_headers.contains("vary"_str) && ! headers.contains("vary"_str));
-            auto       policy    = lihttpto::CachePolicy::make(headers, requested, cache_now());
+            auto       policy    = lihttpto::CachePolicy::make(headers, requested, received);
             const bool supported = storable_status(status, policy);
-            bool reusable = supported && policy.fields.reusable && ! no_store &&
+            bool reusable = admitted && supported && policy.fields.reusable && ! no_store &&
                             ! missing_representation_fields &&
                             ! received_headers.contains("set-cookie"_str) &&
                             (policy.lifetime(permits_heuristic(status)) > i64() ||
@@ -1016,7 +1189,11 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             if (! reusable && replacing.is_some() &&
                 (supported || policy.fields.control.no_store || no_store)) {
                 auto invalidated =
-                    co_await (*store)->invalidate(cache_target(key), context.clone());
+                    state->options.cache_admission || state->options.cache_receipt
+                        ? (co_await replacing->invalidate()).map([](bool) {
+                              return empty {};
+                          })
+                        : co_await (*store)->invalidate(cache_target(key), context.clone());
                 if (invalidated.is_err() && client->config.store_failure == StoreFailure::Fail) {
                     message.body.cancel();
                     (void)co_await attempt_control.close();
@@ -1025,6 +1202,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 }
             }
             if (reusable) {
+                auto replaces                  = replacing ? Some(replacing->id()) : None<u64>();
+                replacing                      = None();
                 auto                   variant = variant_key(policy.fields, request.parts.headers);
                 lihttpto::ResponseHead stored_head { message.head.status,
                                                      rstd::move(headers),
@@ -1037,7 +1216,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                                                  {},
                                                                  rstd::move(policy),
                                                                  rstd::move(variant) },
-                                                               replacing },
+                                                               replaces },
                                                              context.clone());
                 if (writer.is_err()) {
                     if (client->config.store_failure == StoreFailure::Fail) {
@@ -1047,11 +1226,14 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                                        remote };
                     }
                 } else {
-                    auto tap     = Arc<TapState>::make(rstd::move(message.body),
-                                                       rstd::move(writer).unwrap(),
-                                                       attempt_control.clone(),
-                                                       context.clone(),
-                                                       client->config.store_failure);
+                    auto tap = Arc<TapState>::make(rstd::move(message.body),
+                                                   rstd::move(writer).unwrap(),
+                                                   attempt_control.clone(),
+                                                   context.clone(),
+                                                   client->config.store_failure,
+                                                   state->options.cache_receipt.is_some()
+                                                       ? Some(state->options.cache_receipt->clone())
+                                                       : None<CacheReceipt>());
                     cache_tap    = Some(tap.clone());
                     message.body = ResponseBody::from_source(
                         Arc<rstd::dyn<ResponseSource>>::make(TapSource { rstd::move(tap) }));
@@ -1251,6 +1433,12 @@ auto Client::execute(ExecutionRequest request, ExecuteOptions options) const
             Error::InvalidOptions(String::make("invalid HTTP policy or routing"_str)),
             rstd::move(request) });
     if (state_->config.cache.is_some() && state_->config.cache->is_Backend()) {
+        if (options.cache_admission || options.cache_receipt ||
+            (! options.cache_after_redirect && policy.cache != CacheMode::Disabled &&
+             policy.cache != CacheMode::Bypass))
+            return Err(Rejected<ExecutionRequest> {
+                Error::InvalidOptions("per-request cache admission requires a client store"_Str),
+                rstd::move(request) });
         auto cached = cache_capabilities().validate(
             policy.cache, options.partition.as_str(), state_->config.store_failure);
         if (cached.is_err())
@@ -1371,7 +1559,10 @@ auto ExecuteOptions::clone() const -> ExecuteOptions {
              partition.clone(),
              report.is_some() ? Some(report->clone()) : None<ExecutionObserver>(),
              total_timeout,
-             cookies.clone() };
+             cookies.clone(),
+             cache_admission.clone(),
+             cache_after_redirect,
+             cache_receipt.is_some() ? Some(cache_receipt->clone()) : None<CacheReceipt>() };
 }
 
 auto ClientConfig::clone() const -> ClientConfig {

@@ -71,6 +71,7 @@ struct CacheObservation {
     CacheOrigin     origin { CacheOrigin::Network };
     NetworkAccess   network { NetworkAccess::Confirmed };
     CacheValidation validation { CacheValidation::Unknown };
+    Option<i64>     fresh_until;
     auto            from_cache() const -> bool {
         return origin == CacheOrigin::Store || origin == CacheOrigin::BackendCache;
     }
