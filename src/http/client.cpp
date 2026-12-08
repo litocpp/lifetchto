@@ -185,11 +185,12 @@ struct LogicalFields {
 };
 struct LogicalState {
     Arc<ClientState>                 client;
-    Option<ExecutionRequest>         request;
+    // The driver runs and releases in sequence. Rejection returns the request before either runs.
+    mutable Option<ExecutionRequest> request;
     ExecuteOptions                   options;
-    ExecutionPolicy                  policy;
+    mutable ExecutionPolicy          policy;
     Arc<ExecutionObserverState>      report;
-    Vec<Error>                       release_errors;
+    mutable Vec<Error>               release_errors;
     rstd::sync::Mutex<LogicalFields> fields { LogicalFields {} };
     LogicalState(Arc<ClientState>            client,
                  ExecutionRequest            request,
@@ -523,9 +524,9 @@ struct TapSource {
 };
 struct LogicalDriver {
     Arc<LogicalState> state;
-    auto              run(TransferContext context, OutputSender<ResponseMessage> output)
+    auto              run(TransferContext context, OutputSender<ResponseMessage> output) const
         -> coro<ProtocolCompletion>;
-    void request_stop(StopReason reason) {
+    void request_stop(StopReason reason) const {
         Option<BodyControl> body;
         {
             auto f = state->fields.lock().unwrap();
@@ -533,7 +534,7 @@ struct LogicalDriver {
         }
         if (body.is_some()) body->cancel(reason);
     }
-    auto release(ReleaseContext) -> coro<Result<empty>> {
+    auto release(ReleaseContext) const -> coro<Result<empty>> {
         if (state->request.is_some()) {
             auto closed = co_await state->request->body.close();
             if (closed.is_err()) state->release_errors.push(rstd::move(closed).unwrap_err());
@@ -709,7 +710,7 @@ auto only_if_cached_miss(const Arc<LogicalState>&      state,
           rstd::move(body),
           { CacheOrigin::Unknown, NetworkAccess::None, CacheValidation::NotPerformed } });
 }
-auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> output)
+auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> output) const
     -> coro<ProtocolCompletion> {
     auto                               client  = state->client.clone();
     auto                               backend = client->backend.clone();
@@ -1499,7 +1500,7 @@ auto Client::close() const -> coro<CleanupReport> {
     request_close();
     return client_close_report(state_.clone(), registration_->wait_released());
 }
-auto Client::take_close_errors() -> Vec<Error> {
+auto Client::take_close_errors() const -> Vec<Error> {
     auto errors = state_->scope.take_close_errors();
     auto result = registration_->take_release_result();
     if (result && result->is_err()) errors.push(rstd::move(*result).unwrap_err());

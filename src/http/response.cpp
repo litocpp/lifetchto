@@ -55,7 +55,7 @@ auto next_response(Arc<ResponseReadState> state) -> coro<Result<Option<Bytes>>> 
     state->changed.notify();
     co_return rstd::move(result);
 }
-auto ResponseBody::next() -> coro<Result<Option<Bytes>>> {
+auto ResponseBody::next() const -> coro<Result<Option<Bytes>>> {
     return next_response(state_.clone());
 }
 auto ResponseBody::trailers() const -> Result<Option<lihttpto::Headers>> {

@@ -6,7 +6,8 @@ namespace lifetchto
 using rstd::sync::Arc;
 using rstd::sync::Weak;
 struct EventSlot {
-    Option<rstd::task::Waker> waker;
+    // Reads and writes are serialized by the owning event's fields lock.
+    mutable Option<rstd::task::Waker> waker;
 };
 struct EventFields {
     u64                  version {};

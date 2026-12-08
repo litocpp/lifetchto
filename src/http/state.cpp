@@ -23,7 +23,7 @@ void BodyState::set_connect_stage(ConnectStage stage) const {
     changed.notify();
 }
 
-void BodyState::fail(Error e) {
+void BodyState::fail(Error e) const {
     bool changed = false;
     {
         auto f = fields.lock().unwrap();
@@ -39,7 +39,7 @@ void BodyState::fail(Error e) {
     if (changed) notify();
 }
 
-void BodyState::cancel(StopReason reason) {
+void BodyState::cancel(StopReason reason) const {
     bool changed = false;
     {
         auto f      = fields.lock().unwrap();
@@ -77,9 +77,9 @@ auto body_stop(Arc<BodyState> body, bool writing) -> coro<Error> {
             if (f->failed) co_return Error::Closed();
             if (f->canceled || (writing && f->stop_upload)) co_return Error::Canceled();
         }
-        if (body->deadline.is_some()) {
-            auto ready = co_await rstd::async::select(
-                rstd::move(event), rstd::async::sleep(remaining(*body->deadline)));
+        if (auto deadline = body->deadline(); deadline.is_some()) {
+            auto ready = co_await rstd::async::select(rstd::move(event),
+                                                      rstd::async::sleep(remaining(*deadline)));
             if (ready.is_right()) co_return Error::Timeout();
         } else
             co_await rstd::move(event);

@@ -87,6 +87,7 @@ struct NativeDuplexFields {
     Option<Connection>    connection;
     Option<TaskControl>   connecting, reader, writer;
     Option<Result<empty>> ready;
+    Option<ResourcePermit> permit;
     bool                  launched {};
 };
 struct NativeDuplexState {
@@ -96,7 +97,6 @@ struct NativeDuplexState {
     Arc<rstd::sync::atomic::Atomic<bool>> native_done { Arc<rstd::sync::atomic::Atomic<bool>>::make(
         false) };
     Event                                 changed;
-    Option<ResourcePermit>                permit;
     explicit NativeDuplexState(rstd::sync::Weak<NativeState> backend)
         : backend(rstd::move(backend)) {}
     void stop(StopReason reason) const {
@@ -111,6 +111,7 @@ struct NativeDuplexState {
         f->ready = Some(rstd::move(value));
         changed.notify();
     }
+    void release_permit() const { auto permit = fields.lock().unwrap()->permit.take(); }
 };
 struct NativeDuplexReader {
     Arc<NativeDuplexState> state;
@@ -275,7 +276,7 @@ struct NativeDuplexOwner {
             closed = co_await connection->close(ConnectionClose::SendOnly);
         }
         if (channel.is_some()) channel->release_buffers();
-        state->permit = None();
+        state->release_permit();
         state->native_done->store(true);
         auto backend = state->backend.upgrade();
         if (backend) backend->changed.notify();
@@ -327,7 +328,7 @@ struct NativeDuplexDriver {
             auto f = state->fields.lock().unwrap();
             if (f->channel.is_some()) f->channel->release_buffers();
         }
-        state->permit = None();
+        state->release_permit();
         state->native_done->store(true);
         co_return Ok(empty {});
     }
@@ -347,7 +348,7 @@ namespace lifetchto::http
 auto NativeDuplexDriver::run(TransferContext context, OutputSender<DuplexStream> output) const
     -> coro<ProtocolCompletion> {
     auto state            = operation->state.clone();
-    state->body->deadline = context.deadline();
+    state->body->set_deadline(context.deadline());
     auto attempt          = context.begin_attempt();
     if (attempt.is_err())
         co_return ProtocolCompletion { Err(rstd::move(attempt).unwrap_err()),
@@ -357,7 +358,7 @@ auto NativeDuplexDriver::run(TransferContext context, OutputSender<DuplexStream>
     if (permit.is_err())
         co_return ProtocolCompletion { Err(rstd::move(permit).unwrap_err()),
                                        RemoteOutcome::NotDispatched };
-    state->permit = Some(rstd::move(permit).unwrap());
+    state->fields.lock().unwrap()->permit = Some(rstd::move(permit).unwrap());
     auto channel =
         co_await DuplexChannel::make(context.clone(),
                                      rstd::min(operation->backend->options.receive_window,

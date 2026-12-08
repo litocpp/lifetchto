@@ -32,9 +32,9 @@ struct ResponseReadState {
     rstd::sync::Mutex<ResponseReadFields>    fields { ResponseReadFields {} };
     Event                                    changed;
     rstd::async::Mutex<empty>                close_gate { empty {} };
-    Option<coro<Result<empty>>::Future>      close_task;
+    mutable Option<coro<Result<empty>>::Future> close_task;
     rstd::sync::Mutex<ResponseCleanupFields> cleanup { ResponseCleanupFields {} };
-    bool                                     closed {};
+    mutable bool                                closed {};
     explicit ResponseReadState(Arc<rstd::dyn<ResponseSource>> source): source(rstd::move(source)) {}
 };
 void cancel_response(const Arc<ResponseReadState>& state, StopReason reason = StopReason::Canceled);
@@ -98,7 +98,7 @@ public:
         return *this;
     }
     ~ResponseBody() { abandon(); }
-    auto next() -> coro<Result<Option<Bytes>>>;
+    auto next() const -> coro<Result<Option<Bytes>>>;
     auto trailers() const -> Result<Option<lihttpto::Headers>>;
     auto completion() const -> BodyControl { return BodyControl(state_.clone()); }
     void cancel() const {

@@ -599,7 +599,7 @@ auto same_variant(const CacheMetadata& left, const CacheMetadata& right) -> bool
            left.variant.as_slice() == right.variant.as_slice();
 }
 
-auto write_pending(DiskCacheState&           cache,
+auto write_pending(const DiskCacheState&     cache,
                    u64                       id,
                    const Atomic<WriteState>& state,
                    const Bytes&              bytes,
@@ -629,7 +629,7 @@ auto write_pending(DiskCacheState&           cache,
     return Ok(empty {});
 }
 
-auto commit_pending(DiskCacheState&           cache,
+auto commit_pending(const DiskCacheState&     cache,
                     u64                       id,
                     const Atomic<WriteState>& state,
                     lihttpto::Headers         trailers,

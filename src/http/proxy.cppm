@@ -198,10 +198,8 @@ public:
     static auto explicit_proxy(lihttpto::Url url) -> Result<ProxyOptions> {
         auto endpoint = ProxyEndpoint::make(rstd::move(url));
         if (endpoint.is_err()) return Err(rstd::move(endpoint).unwrap_err());
-        auto state  = Arc<State>::make();
-        state->mode = ProxyMode::Explicit;
-        state->all  = Some(rstd::move(endpoint).unwrap());
-        return Ok(ProxyOptions(rstd::move(state)));
+        State state { .mode = ProxyMode::Explicit, .all = Some(rstd::move(endpoint).unwrap()) };
+        return Ok(ProxyOptions(Arc<State>::make(rstd::move(state))));
     }
     static auto system() -> Result<ProxyOptions> {
         auto environment = ProxyEnvironment::capture();
@@ -224,11 +222,10 @@ public:
         if (https.is_err()) return Err(rstd::move(https).unwrap_err());
         auto all = parse(rstd::move(environment.all));
         if (all.is_err()) return Err(rstd::move(all).unwrap_err());
-        auto state   = Arc<State>::make();
-        state->mode  = ProxyMode::System;
-        state->http  = rstd::move(http).unwrap();
-        state->https = rstd::move(https).unwrap();
-        state->all   = rstd::move(all).unwrap();
+        State state { .mode  = ProxyMode::System,
+                      .http  = rstd::move(http).unwrap(),
+                      .https = rstd::move(https).unwrap(),
+                      .all   = rstd::move(all).unwrap() };
         if (environment.no_proxy.is_some()) {
             auto input = environment.no_proxy->as_str();
             if (input.len() > usize(65536)) return Err(Error::TooLarge());
@@ -239,7 +236,7 @@ public:
                 begin      = end + usize(1);
                 if (token.is_empty()) continue;
                 if (token == "*"_str) {
-                    state->bypass.push(Bypass { {}, {}, false, true });
+                    state.bypass.push(Bypass { {}, {}, false, true });
                     continue;
                 }
                 if (token.starts_with("."_str)) token = token.get(usize(1), token.len()).unwrap();
@@ -253,13 +250,13 @@ public:
                     authority->kind == lihttpto::HostKind::Future)
                     return Err(Error::InvalidOptions(
                         "NO_PROXY requires a host with an optional port; CIDR is unsupported"_Str));
-                state->bypass.push(Bypass { String::make(*canonical->host()),
-                                            authority->port,
-                                            authority->kind == lihttpto::HostKind::Name,
-                                            false });
+                state.bypass.push(Bypass { String::make(*canonical->host()),
+                                           authority->port,
+                                           authority->kind == lihttpto::HostKind::Name,
+                                           false });
             }
         }
-        return Ok(ProxyOptions(rstd::move(state)));
+        return Ok(ProxyOptions(Arc<State>::make(rstd::move(state))));
     }
     auto clone() const -> ProxyOptions { return ProxyOptions(state_.clone()); }
     auto mode() const -> ProxyMode { return state_->mode; }

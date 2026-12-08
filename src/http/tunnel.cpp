@@ -41,15 +41,19 @@ struct TunnelFields {
 struct TunnelStreamState {
     rstd::sync::Mutex<TunnelFields> fields { TunnelFields {} };
     Event                           changed, connection_changed;
-    lihttpto::h2::Request           request;
     Instant                         deadline;
     usize                           upload_window;
     u64                             session_id;
     Arc<BodyState>                  connection;
-    u32                             id {};
-    u64                             last_serial {};
-    bool                            reset {};
-    Option<Instant>                 stop_deadline;
+    struct DriverState {
+        lihttpto::h2::Request request;
+        u32                   id {};
+        u64                   last_serial {};
+        bool                  reset {};
+        Option<Instant>       stop_deadline;
+    };
+    // Only the session's driver accesses this state after construction.
+    mutable DriverState driver;
     TunnelStreamState(lihttpto::h2::Request   request,
                       ResourcePermit          permit,
                       Event                   event,
@@ -58,11 +62,11 @@ struct TunnelStreamState {
                       Arc<BodyState>          connection,
                       Option<Bytes>           initial_payload)
         : connection_changed(rstd::move(event)),
-          request(rstd::move(request)),
           deadline(Instant::now() + options.connect_timeout),
           upload_window(options.upload_window),
           session_id(session_id),
-          connection(rstd::move(connection)) {
+          connection(rstd::move(connection)),
+          driver { .request = rstd::move(request) } {
         auto f    = fields.lock().unwrap();
         f->permit = Some(rstd::move(permit));
         if (initial_payload.is_some()) {
@@ -130,17 +134,19 @@ struct TunnelSessionFields {
     bool                        closing {}, draining {}, done {};
     usize                       peer_limit;
     Vec<Error>                  errors;
-    explicit TunnelSessionFields(usize limit): peer_limit(limit) {}
+    Option<TaskControl>         task;
+    Option<ResourcePermit>      permit;
+    TunnelSessionFields(usize limit, ResourcePermit permit)
+        : peer_limit(limit), permit(Some(rstd::move(permit))) {}
 };
 struct TunnelSession {
     u64                                    id;
     rstd::sync::Mutex<TunnelSessionFields> fields;
     Event                                  changed;
     Arc<BodyState>                         connecting { Arc<BodyState>::make(None<Instant>()) };
-    Option<TaskControl>                    task;
-    Option<ResourcePermit>                 permit;
     explicit TunnelSession(u64 id, usize limit, ResourcePermit permit)
-        : id(id), fields(TunnelSessionFields(limit)), permit(Some(rstd::move(permit))) {}
+        : id(id), fields(TunnelSessionFields(limit, rstd::move(permit))) {}
+    void release_permit() const { auto permit = fields.lock().unwrap()->permit.take(); }
     void stop() const {
         {
             auto f     = fields.lock().unwrap();
@@ -426,8 +432,12 @@ struct TunnelPoolOwner {
             errors = rstd::move(f->errors);
         }
         for (const auto& session : sessions) {
-            if (session->task.is_some()) {
-                auto result = co_await session->task->wait();
+            auto task = [&] {
+                auto f = session->fields.lock().unwrap();
+                return f->task.is_some() ? Some(f->task->clone()) : None<TaskControl>();
+            }();
+            if (task.is_some()) {
+                auto result = co_await task->wait();
                 // Task failures are collected by the task's registration scope.
             }
             auto f = session->fields.lock().unwrap();
@@ -492,7 +502,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
 struct TunnelTask {
     rstd::sync::Weak<TunnelPool>    pool;
     rstd::sync::Weak<TunnelSession> session;
-    auto                            run(Cancellation) -> coro<Result<empty>> {
+    auto                            run(Cancellation) const -> coro<Result<empty>> {
         auto p = pool.upgrade();
         auto s = session.upgrade();
         if (p && s) co_await tunnel_driver(rstd::move(p), rstd::move(s));
@@ -565,9 +575,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
     constexpr usize             batch_limit { 64 * 1024 };
     auto settings_deadline = Instant::now() + pool->native->options.connect_timeout;
     auto idle_deadline     = Instant::now() + pool->native->options.idle_timeout;
-    auto find              = [&](u32 id) -> Option<mut_ref<TunnelStreamState>> {
+    auto find              = [&](u32 id) -> Option<ref<TunnelStreamState>> {
         for (const auto& stream : streams)
-            if (stream->id == id) return Some(stream.deref_mut());
+            if (stream->driver.id == id) return Some(stream.deref());
         return None();
     };
     auto queue = [&] {
@@ -577,7 +587,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
             ++scheduled;
             if (item.stream != u32())
                 if (auto stream = find(item.stream); stream.is_some())
-                    (*stream)->last_serial = scheduled;
+                    (*stream)->driver.last_serial = scheduled;
             outgoing.push(TunnelWire { rstd::move(item), scheduled });
         }
     };
@@ -777,8 +787,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                         }
                     }
                     if (graceful) {
-                        s->reset         = true;
-                        s->stop_deadline = Some(now + pool->native->options.tls_close_timeout);
+                        s->driver.reset = true;
+                        s->driver.stop_deadline =
+                            Some(now + pool->native->options.tls_close_timeout);
                         s->changed.notify();
                         break;
                     }
@@ -791,8 +802,8 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                         f->draining = true;
                     }
                     for (const auto& s : streams)
-                        if (s->id == u32() || s->id > last_stream)
-                            s->fail(http2_error(lihttpto::h2::Error::Stream(s->id, u32(7))));
+                        if (s->driver.id == u32() || s->driver.id > last_stream)
+                            s->fail(http2_error(lihttpto::h2::Error::Stream(s->driver.id, u32(7))));
                     if (code != u32())
                         fatal = Some(http2_error(lihttpto::h2::Error::Connection(code)));
                     break;
@@ -812,9 +823,10 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                     f->error.is_none()) {
                     if (now >= s->deadline) {
                         auto stage = s->connect_stage(f->stage);
-                        f->error = Some(connect_failure(Error::Timeout(),
-                                                        ConnectProgress { stage, owner->id, s->id },
-                                                        f->initial_payload));
+                        f->error =
+                            Some(connect_failure(Error::Timeout(),
+                                                 ConnectProgress { stage, owner->id, s->driver.id },
+                                                 f->initial_payload));
                         f->stage = Some(stage);
                         f->failed   = true;
                         f->stopping = true;
@@ -823,40 +835,40 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 }
                 stopping = f->stopping;
                 if (f->consumed != usize()) {
-                    protocol->consume(s->id, f->consumed);
+                    protocol->consume(s->driver.id, f->consumed);
                     f->consumed = usize();
                     progress    = true;
                 }
             }
-            if (! stopping && s->id == u32() && ! protocol->accepting()) {
+            if (! stopping && s->driver.id == u32() && ! protocol->accepting()) {
                 s->fail(http2_error(lihttpto::h2::Error::Stream(u32(), u32(7))));
                 stopping = true;
             }
-            if (stopping && ! s->reset) {
-                if (s->id != u32()) protocol->reset(s->id);
-                s->reset         = true;
-                s->stop_deadline = Some(now + pool->native->options.tls_close_timeout);
+            if (stopping && ! s->driver.reset) {
+                if (s->driver.id != u32()) protocol->reset(s->driver.id);
+                s->driver.reset         = true;
+                s->driver.stop_deadline = Some(now + pool->native->options.tls_close_timeout);
                 progress         = true;
             }
-            if (! stopping && s->id == u32() && protocol->accepting()) {
-                auto opened = protocol->open(s->request);
+            if (! stopping && s->driver.id == u32() && protocol->accepting()) {
+                auto opened = protocol->open(s->driver.request);
                 if (opened.is_ok()) {
-                    s->id = *opened;
+                    s->driver.id = *opened;
                     {
                         auto f       = s->fields.lock().unwrap();
-                        f->stream_id = s->id;
+                        f->stream_id = s->driver.id;
                         f->stage     = Some(ConnectStage::ConnectQueued);
                     }
-                    s->request = {};
+                    s->driver.request = {};
                     progress   = true;
                 }
             }
-            if (s->stop_deadline.is_some()) {
-                if (now >= *s->stop_deadline && completed < s->last_serial) {
+            if (s->driver.stop_deadline.is_some()) {
+                if (now >= *s->driver.stop_deadline && completed < s->driver.last_serial) {
                     fatal = Some(Error::Timeout());
                     break;
                 }
-                wake(*s->stop_deadline);
+                wake(*s->driver.stop_deadline);
             }
         }
         queue();
@@ -865,8 +877,9 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
             bool done;
             {
                 auto f = s->fields.lock().unwrap();
-                done   = (s->reset || (f->local_end && f->remote_end && f->buffered == usize())) &&
-                         completed >= s->last_serial;
+                done   = (s->driver.reset ||
+                          (f->local_end && f->remote_end && f->buffered == usize())) &&
+                         completed >= s->driver.last_serial;
                 if (done) {
                     f->released = true;
                     if (! f->graceful_reset || f->stopping) {
@@ -882,7 +895,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 ++i;
                 continue;
             }
-            if (s->id != u32()) protocol->forget(s->id);
+            if (s->driver.id != u32()) protocol->forget(s->driver.id);
             s->changed.notify();
             streams.remove(i);
             progress = true;
@@ -917,7 +930,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 next_upload  = (next_upload + usize(1)) % streams.len();
                 auto f       = s->fields.lock().unwrap();
                 bool initial = f->initial_write.is_some() && ! f->initial_write->done;
-                if (s->id == u32() || f->stopping || f->local_end ||
+                if (s->driver.id == u32() || f->stopping || f->local_end ||
                     (f->head.is_none() && ! f->transferred && ! initial))
                     continue;
                 Bytes bytes;
@@ -925,18 +938,19 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 bool  ending = ! initial && f->shutdown_requested && f->write.is_none();
                 auto& write  = initial ? f->initial_write : f->write;
                 if (write.is_some() && ! write->done) {
-                    count =
-                        rstd::min(write->bytes.len() - write->queued, protocol->writable(s->id));
+                    count = rstd::min(write->bytes.len() - write->queued,
+                                      protocol->writable(s->driver.id));
                     if (count != usize())
                         bytes = write->bytes.slice(write->queued, write->queued + count);
                 }
                 if (count == usize() && ! ending) continue;
-                auto sent = protocol->send(s->id, rstd::move(bytes), ending);
+                auto sent = protocol->send(s->driver.id, rstd::move(bytes), ending);
                 if (sent.is_err()) {
                     auto stage  = initial ? s->connect_stage(f->stage) : ConnectStage::TunnelIo;
-                    f->error    = Some(connect_failure(http2_error(rstd::move(sent).unwrap_err()),
-                                                       ConnectProgress { stage, owner->id, s->id },
-                                                       f->initial_payload));
+                    f->error =
+                        Some(connect_failure(http2_error(rstd::move(sent).unwrap_err()),
+                                             ConnectProgress { stage, owner->id, s->driver.id },
+                                             f->initial_payload));
                     f->stopping = true;
                     f->failed   = true;
                     s->changed.notify();
@@ -1038,7 +1052,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
         for (auto& error : connecting->cleanup_errors) f->errors.push(rstd::move(error));
         connecting->cleanup_errors.clear();
     }
-    owner->permit = None();
+    owner->release_permit();
     owner->changed.notify();
     co_return empty {};
 }
@@ -1091,7 +1105,7 @@ auto tunnel_connected(Arc<TunnelPool> pool, Arc<TunnelStreamState> state)
                     auto context = failure_progress(
                         error,
                         ConnectProgress {
-                            state->connect_stage(f->stage), state->session_id, state->id });
+                            state->connect_stage(f->stage), state->session_id, f->stream_id });
                     error = connect_failure(rstd::move(error), context, f->initial_payload);
                 }
                 co_return Err(rstd::move(error));
@@ -1102,7 +1116,7 @@ auto tunnel_connected(Arc<TunnelPool> pool, Arc<TunnelStreamState> state)
                     co_return Err(connect_failure(Error::Canceled(),
                                                   ConnectProgress { state->connect_stage(f->stage),
                                                                     state->session_id,
-                                                                    state->id },
+                                                                    f->stream_id },
                                                   f->initial_payload));
                 co_return Err(Error::Canceled());
             }
@@ -1251,7 +1265,7 @@ auto tunnel_open(Arc<TunnelPool>          pool,
     for (usize i; i < f->sessions.len();) {
         auto session = f->sessions[i].clone();
         auto s       = session->fields.lock().unwrap();
-        if (s->done && session->task.is_some() && session->task->is_finished()) {
+        if (s->done && s->task.is_some() && s->task->is_finished()) {
             for (auto& error : s->errors) f->errors.push(rstd::move(error));
             s->errors.clear();
             f->sessions.remove(i);
@@ -1283,11 +1297,13 @@ auto tunnel_open(Arc<TunnelPool>          pool,
                                                  selected->id,
                                                  selected->connecting.clone(),
                                                  rstd::move(initial_payload));
+    bool launch;
     {
         auto s = selected->fields.lock().unwrap();
         s->streams.push(state.clone());
+        launch = s->task.is_none();
     }
-    if (selected->task.is_none()) {
+    if (launch) {
         auto task = pool->resources.spawn(TunnelTask { pool.downgrade(), selected.downgrade() });
         if (task.is_err()) {
             state->fail(rstd::move(task).unwrap_err().error);
@@ -1303,10 +1319,10 @@ auto tunnel_open(Arc<TunnelPool>          pool,
                 if (s->initial_write.is_some())
                     initial_payload = Some(rstd::move(s->initial_write->bytes));
             }
-            selected->permit = None();
+            selected->release_permit();
             return reject(state->fields.lock().unwrap()->error.take().unwrap());
         }
-        selected->task = Some(rstd::move(*task));
+        selected->fields.lock().unwrap()->task = Some(rstd::move(*task));
     }
     selected->changed.notify();
     return Ok(PendingTunnel(rstd::move(state), rstd::move(pool)));

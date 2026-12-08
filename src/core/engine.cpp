@@ -107,10 +107,12 @@ void ResourcePermit::reset() {
 void TransferScope::request_close() const {
     if (scope_) {
         seal_scope(scope_, true);
-        if (scope_->parent_record.is_some()) {
-            auto record = scope_->parent_record->upgrade();
-            if (record) start_release(record);
-        }
+        auto parent = [&]() -> Option<Arc<ResourceRecord>> {
+            auto fields = scope_->fields.lock().unwrap();
+            if (fields->parent_record.is_none()) return None();
+            return Some(fields->parent_record->upgrade());
+        }();
+        if (parent.is_some() && *parent) start_release(*parent);
     }
 }
 
@@ -119,7 +121,7 @@ auto TransferScope::close() const -> coro<CleanupReport> {
     return drain_scope(scope_.clone());
 }
 
-auto TransferScope::take_close_errors() -> Vec<Error> {
+auto TransferScope::take_close_errors() const -> Vec<Error> {
     return scope_->cleanup->take().unwrap_or(Vec<Error> {});
 }
 
@@ -344,10 +346,12 @@ void stop_operation(const Arc<OperationState>& state, StopReason reason) {
 }
 
 auto wait_transfer(Arc<OperationState> state) -> coro<Arc<TransferReport>> {
-    if (state->record.is_some()) {
-        auto record = state->record->upgrade();
-        if (record) (void)co_await wait_resource(rstd::move(record));
-    }
+    auto record = [&]() -> Option<Arc<ResourceRecord>> {
+        auto fields = state->fields.lock().unwrap();
+        if (fields->record.is_none()) return None();
+        return Some(fields->record->upgrade());
+    }();
+    if (record.is_some() && *record) (void)co_await wait_resource(record.take().unwrap());
     for (;;) {
         auto event = state->changed.listen();
         {
@@ -422,7 +426,7 @@ auto EngineHandle::scope(ScopeOptions) const -> Result<TransferScope> {
     auto record = Arc<ResourceRecord>::make(
         rstd::move(owner), parent->runtime.clone(), parent->cleanup.clone());
     record->permit       = Some(rstd::move(permit).unwrap());
-    scope->parent_record = Some(record.downgrade());
+    scope->fields.lock().unwrap()->parent_record = Some(record.downgrade());
     auto admitted        = admit_resource(parent, record.clone());
     if (admitted.is_err()) return Err(rstd::move(admitted).unwrap_err());
     return Ok(TransferScope(rstd::move(scope)));
@@ -446,7 +450,7 @@ void CleanupReport::merge(CleanupReport report) {
         if (errors.len() < usize(16)) errors.push(rstd::move(error));
 }
 
-void CloseOutcome::complete(Result<empty> result) {
+void CloseOutcome::complete(Result<empty> result) const {
     auto f = fields.lock().unwrap();
     if (result.is_err()) {
         f->report.total_errors = usize(1);
@@ -463,7 +467,7 @@ auto CloseOutcome::take_result() const -> Option<Result<empty>> {
     return fields.lock().unwrap()->result.take();
 }
 
-void ResourceRecord::stop(StopReason reason) {
+void ResourceRecord::stop(StopReason reason) const {
     {
         auto f = flags.lock().unwrap();
         if (f->done) return;

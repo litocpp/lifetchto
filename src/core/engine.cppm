@@ -64,7 +64,7 @@ struct CloseOutcomeFields {
 };
 struct CloseOutcome {
     rstd::sync::Mutex<CloseOutcomeFields> fields { CloseOutcomeFields {} };
-    void                                  complete(Result<empty> result);
+    void                                  complete(Result<empty> result) const;
     auto                                  report() const -> CleanupReport;
     auto                                  take_result() const -> Option<Result<empty>>;
 };
@@ -133,8 +133,9 @@ struct ResourceRecord {
     rstd::sync::Mutex<ResourceFlags>       flags { ResourceFlags {} };
     Event                                  changed;
     rstd::async::Mutex<empty>              join_gate { empty {} };
-    Option<rstd::async::JoinHandle<empty>> task;
-    Option<ResourcePermit>                 permit;
+    // The flags lock publishes the task, and join_gate serializes its waiters.
+    mutable Option<rstd::async::JoinHandle<empty>> task;
+    mutable Option<ResourcePermit>                 permit;
     Arc<ResourceObservation>               observation { Arc<ResourceObservation>::make() };
     Arc<CleanupState>                      cleanup;
     ResourceRecord(Arc<rstd::dyn<ManagedResource>> owner,
@@ -146,7 +147,7 @@ struct ResourceRecord {
           cleanup(Arc<CleanupState>::make(Some(rstd::move(parent)))) {
         if (! leased) cleanup->forward();
     }
-    void stop(StopReason reason);
+    void stop(StopReason reason) const;
     auto finished() const -> bool;
 };
 void start_release(const Arc<ResourceRecord>& record);
@@ -156,9 +157,9 @@ auto wait_resource_report(Arc<ResourceRecord> record) -> coro<CleanupReport>;
 struct UnregisteredClose {
     Arc<rstd::dyn<ManagedResource>>     owner;
     rstd::async::Mutex<empty>           gate { empty {} };
-    Option<coro<Result<empty>>::Future> task;
+    mutable Option<coro<Result<empty>>::Future> task;
     CloseOutcome                        outcome;
-    bool                                closed {};
+    mutable bool                                closed {};
     explicit UnregisteredClose(Arc<rstd::dyn<ManagedResource>> owner): owner(rstd::move(owner)) {}
 };
 auto wait_unregistered_close(Arc<UnregisteredClose> state) -> coro<CleanupReport>;
@@ -240,12 +241,12 @@ public:
 };
 struct ScopeFields {
     Vec<Arc<ResourceRecord>> entries;
+    Option<rstd::sync::Weak<ResourceRecord>> parent_record;
     bool                     closed {};
 };
 struct ScopeState {
     rstd::async::RuntimeHandle               runtime;
     Arc<BudgetState>                         budget;
-    Option<rstd::sync::Weak<ResourceRecord>> parent_record;
     Cancellation                             cancellation;
     rstd::sync::Mutex<ScopeFields>           fields { ScopeFields {} };
     Arc<CleanupState>                        cleanup;
@@ -281,7 +282,7 @@ template<class D>
 struct TaskState {
     rstd::sync::Mutex<Option<Arc<D>>>              work;
     Cancellation                                   cancellation;
-    Option<rstd::async::JoinHandle<Result<empty>>> task;
+    mutable Option<rstd::async::JoinHandle<Result<empty>>> task;
     explicit TaskState(D work): work(Some(Arc<D>::make(rstd::move(work)))) {}
 };
 template<class D>
@@ -342,7 +343,7 @@ public:
         return Ok(ResourceLease<T>(rstd::move(access), rstd::move(record)));
     }
     template<class D>
-    auto spawn(D work) -> rstd::Result<TaskControl, Rejected<D>>;
+    auto spawn(D work [[safety::retains]]) const -> rstd::Result<TaskControl, Rejected<D>>;
     auto reserve(ResourceAmount amount) const -> coro<Result<ResourcePermit>>;
 };
 export struct Progress {
@@ -407,6 +408,7 @@ struct OperationFields {
     bool                        output_ready {};
     Progress                    progress;
     Option<Arc<TransferReport>> report;
+    Option<rstd::sync::Weak<ResourceRecord>> record;
 };
 struct OperationState {
     Arc<ScopeState>                          scope;
@@ -414,7 +416,6 @@ struct OperationState {
     Option<Instant>                          deadline;
     rstd::sync::Mutex<OperationFields>       fields { OperationFields {} };
     Event                                    changed;
-    Option<rstd::sync::Weak<ResourceRecord>> record;
     OperationState(Arc<ScopeState> scope, Arc<AttemptBudget> attempts, Option<Instant> deadline)
         : scope(rstd::move(scope)), attempts(rstd::move(attempts)), deadline(deadline) {}
 };
@@ -510,9 +511,9 @@ struct PreparedState {
     Arc<rstd::dyn<ProtocolDriver<T>>>            driver;
     rstd::sync::Mutex<PreparedFlags>             flags { PreparedFlags {} };
     rstd::async::Mutex<empty>                    gate { empty {} };
-    Option<typename coro<Result<empty>>::Future> release;
+    mutable Option<typename coro<Result<empty>>::Future> release;
     CloseOutcome                                 outcome;
-    bool                                         closed {};
+    mutable bool                                         closed {};
     explicit PreparedState(Arc<rstd::dyn<ProtocolDriver<T>>> driver): driver(rstd::move(driver)) {}
 };
 template<class T>
@@ -590,7 +591,7 @@ struct OutputState {
     Arc<OperationState>                    operation;
     Arc<rstd::dyn<ProtocolDriver<T>>>      driver;
     rstd::sync::Mutex<OutputFields<T>>     fields { OutputFields<T> {} };
-    Option<rstd::async::JoinHandle<empty>> task;
+    mutable Option<rstd::async::JoinHandle<empty>> task;
     rstd::async::Mutex<empty>              task_gate { empty {} };
     explicit OutputState(Arc<OperationState> operation, Arc<rstd::dyn<ProtocolDriver<T>>> driver)
         : operation(rstd::move(operation)), driver(rstd::move(driver)) {}
@@ -684,13 +685,13 @@ public:
     }
     auto output() const -> coro<Result<T>> { return read_output(state_.clone()); }
     // Errors after output publication remain owned by this transfer, not its report.
-    auto take_error() -> Option<Error> {
+    auto take_error() const -> Option<Error> {
         auto f = state_->fields.lock().unwrap();
         if (! f->published || ! f->taken) return None();
         return f->error.take();
     }
     auto control() const -> TransferControl { return TransferControl(state_->operation.clone()); }
-    auto take_cleanup_errors() -> Vec<Error> {
+    auto take_cleanup_errors() const -> Vec<Error> {
         return state_->operation->scope->cleanup->take().unwrap_or(Vec<Error> {});
     }
 };
@@ -831,8 +832,8 @@ public:
     }
     void request_close() const;
     auto close() const -> coro<CleanupReport>;
-    auto take_close_errors() -> Vec<Error>;
-    void record_cleanup_error(Error error) { scope_->cleanup->record(rstd::move(error)); }
+    auto take_close_errors() const -> Vec<Error>;
+    void record_cleanup_error(Error error) const { scope_->cleanup->record(rstd::move(error)); }
 };
 export using ScopeHandle = EngineHandle;
 export class EngineHandle {
@@ -879,7 +880,7 @@ public:
     }
     void request_close() const { scope_.request_close(); }
     auto close() const -> coro<CleanupReport> { return scope_.close(); }
-    auto take_close_errors() -> Vec<Error> { return scope_.take_close_errors(); }
+    auto take_close_errors() const -> Vec<Error> { return scope_.take_close_errors(); }
 };
 } // namespace lifetchto
 export namespace rstd
@@ -917,7 +918,7 @@ auto run_task(Arc<TaskState<D>> state) -> coro<Result<empty>> {
     co_return co_await work->run(state->cancellation.clone());
 }
 template<class D>
-auto ResourceContext::spawn(D work) -> rstd::Result<TaskControl, Rejected<D>> {
+auto ResourceContext::spawn(D work) const -> rstd::Result<TaskControl, Rejected<D>> {
     auto permit =
         lifetchto::try_reserve(scope_->budget.clone(), ResourceAmount { .tasks = usize(1) });
     if (permit.is_err())
@@ -986,7 +987,7 @@ auto submit_operation(Arc<ScopeState>            parent,
             flags->accepted = true;
         }
         record->permit    = Some(rstd::move(permit).unwrap());
-        operation->record = Some(record.downgrade());
+        operation->fields.lock().unwrap()->record = Some(record.downgrade());
         output->task      = Some(parent->runtime.spawn_with([output = output.clone()]() mutable {
             return run_operation(rstd::move(output));
         }));

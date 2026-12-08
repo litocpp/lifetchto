@@ -233,6 +233,6 @@ public:
         -> rstd::Result<PendingUpgrade, Rejected<UpgradeRequest>>;
     void request_close() const;
     auto close() const -> coro<CleanupReport>;
-    auto take_close_errors() -> Vec<Error>;
+    auto take_close_errors() const -> Vec<Error>;
 };
 } // namespace lifetchto::http

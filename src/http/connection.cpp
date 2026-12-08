@@ -457,7 +457,8 @@ auto secure_connection(Connection&          connection,
 #endif
 auto connect_deadline(const TransportOptions& options, const BodyState& body) -> Instant {
     auto result = Instant::now() + options.connect_timeout;
-    if (body.deadline.is_some() && *body.deadline < result) result = *body.deadline;
+    if (auto deadline = body.deadline(); deadline.is_some() && *deadline < result)
+        result = *deadline;
     return result;
 }
 auto close_dial(Arc<rstd::dyn<TcpDial>> dial, Arc<NativeState> client, Arc<BodyState> body)
@@ -513,7 +514,8 @@ auto connect_tcp(rstd::net::SocketAddr                address,
     }
     auto stream = rstd::move(connecting).into_stream();
     if (stream.is_err()) co_return Err(Error::Connect(stream.unwrap_err()));
-    auto configured = stream->set_nodelay(client->options.tcp.nodelay.unwrap_or(true));
+    const auto& nodelay    = client->options.tcp.nodelay;
+    auto        configured = stream->set_nodelay(nodelay.is_none() || *nodelay);
     if (configured.is_ok() && client->options.tcp.keepalive.is_some())
         configured = stream->set_keepalive(*client->options.tcp.keepalive);
     if (configured.is_err()) {

@@ -9,6 +9,7 @@ using rstd::async::coro;
 using rstd::bytes::Bytes;
 struct BodyFields {
     ConnectStage                   connect_stage { ConnectStage::Dial };
+    Option<Instant>                deadline;
     Option<lihttpto::ResponseHead> head;
     Option<ByteQueue>              queue;
     Option<lihttpto::Headers>      trailers;
@@ -25,25 +26,28 @@ struct BodyFields {
 struct BodyState {
     rstd::sync::Mutex<BodyFields>    fields { BodyFields {} };
     Event                            changed;
-    Option<Instant>                  deadline;
     Option<BodyTrafficObserver>      body_progress;
     rstd::sync::Mutex<Option<Event>> connection_changed { None<Event>() };
     void                             record_cleanup(Result<empty> result) const;
     void                             notify() const;
     explicit BodyState(Option<Instant> deadline, Option<BodyTrafficObserver> traffic = {})
-        : deadline(deadline), body_progress(rstd::move(traffic)) {
+        : fields(BodyFields { .deadline = deadline }), body_progress(rstd::move(traffic)) {
         if (body_progress.is_some()) body_progress->initialize();
     }
     void set_connect_stage(ConnectStage stage) const;
     auto connect_stage() const -> ConnectStage { return fields.lock().unwrap()->connect_stage; }
+    auto deadline() const -> Option<Instant> { return fields.lock().unwrap()->deadline; }
+    void set_deadline(Option<Instant> deadline) const {
+        fields.lock().unwrap()->deadline = deadline;
+    }
     void sent_body(usize count) const {
         if (body_progress.is_some()) body_progress->sent(count);
     }
     void received_body(usize count) const {
         if (body_progress.is_some()) body_progress->received(count);
     }
-    void fail(Error e);
-    void cancel(StopReason reason = StopReason::Canceled);
+    void fail(Error e) const;
+    void cancel(StopReason reason = StopReason::Canceled) const;
 };
 struct Work {
     ExchangeRequest          request;
@@ -70,8 +74,8 @@ struct Slot {
     Option<ProxyEndpoint>         proxy;
     rstd::sync::Mutex<SlotFields> fields { SlotFields {} };
     Event                         changed;
-    Option<TaskControl>           task;
-    Option<ResourcePermit>        permit;
+    mutable Option<TaskControl>    task;
+    mutable Option<ResourcePermit> permit;
     rstd::async::Mutex<empty>     join_gate { empty {} };
     Slot(String origin, Option<Arc<Route>> route, Option<ProxyEndpoint> proxy = {})
         : origin(rstd::move(origin)), route(rstd::move(route)), proxy(rstd::move(proxy)) {}
@@ -115,7 +119,7 @@ auto guarded(Arc<BodyState> body, rstd::async::coro<Result<T>> task, bool writin
         if (f->failed) co_return Err(Error::Closed());
         if (f->canceled || (writing && f->stop_upload)) co_return Err(Error::Canceled());
     }
-    if (body->deadline.is_some() && Instant::now() >= *body->deadline)
+    if (auto deadline = body->deadline(); deadline.is_some() && Instant::now() >= *deadline)
         co_return Err(Error::Timeout());
     auto work  = task.into_future();
     auto ready = co_await rstd::async::select(rstd::future::by_ref(work),

@@ -61,7 +61,8 @@ auto same_route(const Option<Arc<Route>>& left, const Option<Arc<Route>>& right)
 auto join_slot(Arc<Slot> slot) -> coro<Result<empty>>;
 struct AttemptData {
     Arc<NativeState>      native;
-    Option<ExchangeInput> input;
+    // Only the attempt coroutine or its subsequent release consumes the input.
+    mutable Option<ExchangeInput> input;
     Arc<BodyState>        body;
     AttemptData(Arc<NativeState> native, ExchangeInput input)
         : native(rstd::move(native)),
@@ -71,13 +72,13 @@ struct AttemptData {
 struct NativeSlotTask {
     rstd::sync::Weak<NativeState> state;
     rstd::sync::Weak<Slot>        slot;
-    auto                          run(Cancellation) -> coro<Result<empty>> {
+    auto                          run(Cancellation) const -> coro<Result<empty>> {
         auto owner      = state.upgrade();
         auto connection = slot.upgrade();
         if (owner && connection) co_await driver(rstd::move(owner), rstd::move(connection));
         co_return Ok(empty {});
     }
-    void request_stop(StopReason) {
+    void request_stop(StopReason) const {
         auto connection = slot.upgrade();
         if (! connection) return;
         {
@@ -102,7 +103,7 @@ auto perform_exchange(Arc<AttemptData> attempt, TransferContext context)
     if (resources.is_err()) co_return Err(rstd::move(resources).unwrap_err());
     auto deadline  = context.deadline();
     auto body      = attempt->body.clone();
-    body->deadline = deadline;
+    body->set_deadline(deadline);
     CancelOnDrop      cancellation(body.clone());
     QueueGuard        queue { state.clone() };
     Option<Arc<Slot>> selected;
@@ -380,13 +381,13 @@ struct AttemptLease {
 };
 struct NativeAttempt {
     Arc<AttemptData> data;
-    auto             run(TransferContext context, OutputSender<ResponseMessage> output)
+    auto             run(TransferContext context, OutputSender<ResponseMessage> output) const
         -> coro<ProtocolCompletion>;
-    void request_stop(StopReason reason) {
+    void request_stop(StopReason reason) const {
         data->body->cancel(reason);
         data->native->changed.notify();
     }
-    auto wait_released() -> coro<empty> {
+    auto wait_released() const -> coro<empty> {
         if (data->input.is_some()) {
             data->input->body.cancel();
             auto closed = co_await data->input->body.close();
@@ -412,7 +413,7 @@ struct NativeAttempt {
         }
         co_return empty {};
     }
-    auto release(ReleaseContext) -> coro<Result<empty>> {
+    auto release(ReleaseContext) const -> coro<Result<empty>> {
         co_await wait_released();
         co_return take_body_cleanup(data->body);
     }
@@ -435,7 +436,7 @@ struct Impl<lifetchto::ManagedResource, lifetchto::http::AttemptLease>
 } // namespace rstd
 namespace lifetchto::http
 {
-auto NativeAttempt::run(TransferContext context, OutputSender<ResponseMessage> output)
+auto NativeAttempt::run(TransferContext context, OutputSender<ResponseMessage> output) const
     -> coro<ProtocolCompletion> {
     auto allowance = context.begin_attempt();
     if (allowance.is_err())

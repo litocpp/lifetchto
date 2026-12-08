@@ -18,6 +18,7 @@ struct DuplexFields {
     Option<Result<empty>> terminal;
     Option<FailureReport> failure;
     Option<Error>         write_error;
+    Option<ResourcePermit> outgoing_permit;
     bool                  owner_dropped {};
     bool                  reading {}, writing {}, output_closed {}, released {}, taken {};
 };
@@ -28,8 +29,7 @@ struct DuplexState {
     TransferControl                 control;
     Cancellation                    stopped;
     Event                           changed;
-    rstd::sync::Mutex<DuplexFields> fields { DuplexFields {} };
-    Option<ResourcePermit>          outgoing_permit;
+    rstd::sync::Mutex<DuplexFields> fields;
     DuplexState(ByteQueue       incoming,
                 usize           window,
                 TransferControl control,
@@ -39,7 +39,7 @@ struct DuplexState {
           window(window),
           half_close(half_close),
           control(rstd::move(control)),
-          outgoing_permit(Some(rstd::move(permit))) {}
+          fields(DuplexFields { .outgoing_permit = Some(rstd::move(permit)) }) {}
     void stop(StopReason reason) const;
     void fail(Error error, StopReason reason = StopReason::Canceled) const;
     void observe_failure(const Error& error, StopReason reason = StopReason::Canceled) const;
@@ -372,13 +372,14 @@ auto DuplexChannel::wait_finished() const -> coro<Result<empty>> {
 void DuplexChannel::release_buffers() const {
     state_->stop(StopReason::OwnerClosed);
     Option<DuplexWrite> pending;
+    Option<ResourcePermit> permit;
     {
         auto f      = state_->fields.lock().unwrap();
         f->released = true;
         pending     = f->pending.take();
+        permit      = f->outgoing_permit.take();
     }
     pending = None();
     state_->incoming.release();
-    state_->outgoing_permit = None();
 }
 } // namespace lifetchto

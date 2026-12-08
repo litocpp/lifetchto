@@ -8,9 +8,9 @@ namespace lifetchto
 struct UploadSourceState {
     Arc<rstd::dyn<ByteSource>>          source;
     rstd::async::Mutex<empty>           close_gate { empty {} };
-    Option<coro<Result<empty>>::Future> release;
+    mutable Option<coro<Result<empty>>::Future> release;
     CloseOutcome                        outcome;
-    bool                                closed {};
+    mutable bool                                closed {};
     explicit UploadSourceState(Arc<rstd::dyn<ByteSource>> source): source(rstd::move(source)) {}
 };
 
@@ -110,9 +110,9 @@ struct UploadPlanState {
     UploadMetadata                            metadata;
     rstd::sync::Mutex<UploadPlanFields>       fields { UploadPlanFields {} };
     rstd::async::Mutex<empty>                 close_gate { empty {} };
-    bool                                      closed {};
+    mutable bool                                      closed {};
     CloseOutcome                              outcome;
-    Option<coro<Result<rstd::empty>>::Future> close_task;
+    mutable Option<coro<Result<rstd::empty>>::Future> close_task;
 };
 
 UploadPlan::UploadPlan(): state_(Arc<UploadPlanState>::make()) {
@@ -131,16 +131,18 @@ auto UploadPlan::operator=(UploadPlan&& other) noexcept -> UploadPlan& {
 
 auto UploadPlan::bytes(Bytes bytes) -> UploadPlan {
     UploadPlan plan;
-    plan.state_->metadata.length = Some(u64(bytes.len().to_primitive()));
-    plan.state_->bytes           = Some(rstd::move(bytes));
+    auto&      state      = plan.state_.get_mut().unwrap().get_mut();
+    state.metadata.length = Some(u64(bytes.len().to_primitive()));
+    state.bytes           = Some(rstd::move(bytes));
     return plan;
 }
 
 auto UploadPlan::once(UploadBody body) -> UploadPlan {
     UploadPlan plan;
-    plan.state_->metadata.length = body.length();
+    auto&      state      = plan.state_.get_mut().unwrap().get_mut();
+    state.metadata.length = body.length();
     {
-        auto f        = plan.state_->fields.lock().unwrap();
+        auto f        = state.fields.lock().unwrap();
         f->once       = Some(rstd::move(body));
         f->single_use = true;
     }
@@ -150,8 +152,9 @@ auto UploadPlan::once(UploadBody body) -> UploadPlan {
 auto UploadPlan::repeatable(UploadMetadata metadata, Arc<rstd::dyn<UploadFactory>> factory)
     -> UploadPlan {
     UploadPlan plan;
-    plan.state_->metadata = metadata;
-    plan.state_->factory  = Some(rstd::move(factory));
+    auto&      state = plan.state_.get_mut().unwrap().get_mut();
+    state.metadata   = metadata;
+    state.factory    = Some(rstd::move(factory));
     return plan;
 }
 

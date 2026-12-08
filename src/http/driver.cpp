@@ -24,8 +24,8 @@ auto upload(Connection& connection, Work& work, const TransportOptions& options)
     if (sent.is_err()) co_return Err(rstd::move(sent).unwrap_err());
     if (work.request.parts().headers.contains("expect"_str)) {
         auto until = Instant::now() + options.expect_continue_timeout;
-        if (work.body->deadline.is_some() && *work.body->deadline < until)
-            until = *work.body->deadline;
+        if (auto deadline = work.body->deadline(); deadline.is_some() && *deadline < until)
+            until = *deadline;
         for (;;) {
             auto event = work.body->changed.listen();
             {
