@@ -126,14 +126,14 @@ auto respond(liserveto::Request request, Calls& calls) -> coro<liserveto::Respon
 }
 
 struct ContextDriver {
-    auto run(TransferContext context, OutputSender<TransferContext> output)
+    auto run(TransferContext context, OutputSender<TransferContext> output) const
         -> coro<ProtocolCompletion> {
         (void)output.publish(context.clone());
         auto completed = co_await context.delay(Duration::from_secs(u64(20)));
         co_return ProtocolCompletion { rstd::move(completed), RemoteOutcome::NotApplicable };
     }
-    void request_stop(StopReason) {}
-    auto release(ReleaseContext) -> coro<lifetchto::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(StopReason) const {}
+    auto release(ReleaseContext) const -> coro<lifetchto::Result<empty>> { co_return Ok(empty {}); }
 };
 
 auto key(ref<str> url) -> http::CacheKey {
@@ -514,6 +514,75 @@ TEST(HttpDiskCache, KeepsSnapshotsAndRejectsStaleAndCanceledWriters) {
         co_return empty {};
     };
     runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, KeepsScopedMetadataInRecoveredSnapshotsAfterClose) {
+    using rstd::alloc::SharedAllocator;
+    using rstd::alloc::SharedTrackingAllocator;
+    using rstd::alloc::VirtualMemoryAllocator;
+    auto tracker = SharedTrackingAllocator<VirtualMemoryAllocator>::make(VirtualMemoryAllocator {});
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = rstd::fs::TempDir::make("lifetchto-cache-allocator"_str).unwrap();
+        auto engine  = Engine::make(runtime.handle()).unwrap();
+        auto transfer =
+            engine.submit(PreparedOperation<TransferContext>::make(ContextDriver {})).unwrap();
+        auto               context = (co_await transfer.output()).unwrap();
+        auto               address = key("https://example.test/scoped"_str);
+        const array<u8, 2> raw { u8('x'), u8(255) };
+        {
+            auto store = (co_await http::DiskCache::open_in(runtime.handle(),
+                                                            PathBuf::from(scratch.path()),
+                                                            SharedAllocator::make(tracker.clone())))
+                             .unwrap();
+            auto baseline = tracker.snapshot().live_bytes;
+            auto generation =
+                (co_await store.lookup(address.clone(), context.clone())).unwrap().generation;
+            auto spec = write_spec(address, generation);
+            spec.metadata.request.headers.add("Accept"_str, "image/avif"_str).unwrap();
+            spec.metadata.head.reason =
+                Some(lihttpto::HeaderValue::make("Saved"_str.as_bytes()).unwrap());
+            spec.metadata.head.headers
+                .add("X-Raw"_str, lihttpto::HeaderValue::make(raw.as_slice()).unwrap())
+                .unwrap();
+            auto writer  = (co_await store.begin_write(rstd::move(spec), context.clone())).unwrap();
+            auto payload = Bytes::copy_from_slice("scoped content"_str.as_bytes());
+            (co_await writer.write(rstd::move(payload), context.clone())).unwrap();
+            lihttpto::Headers trailers;
+            trailers.add("X-Final"_str, "true"_str).unwrap();
+            EXPECT_EQ((co_await writer.commit(rstd::move(trailers), context.clone())).unwrap(),
+                      http::CommitResult::Published);
+            EXPECT_TRUE(tracker.snapshot().live_bytes > baseline);
+            (co_await store.close()).unwrap();
+        }
+        Option<http::CacheEntry> saved;
+        {
+            auto recovered =
+                (co_await http::DiskCache::open_in(runtime.handle(),
+                                                   PathBuf::from(scratch.path()),
+                                                   SharedAllocator::make(tracker.clone())))
+                    .unwrap();
+            auto lookup = (co_await recovered.lookup(address.clone(), context.clone())).unwrap();
+            saved       = lookup.candidates.pop();
+            (co_await recovered.close()).unwrap();
+        }
+        EXPECT_TRUE(tracker.snapshot().live_bytes > u64());
+        const auto& metadata = saved->metadata();
+        EXPECT_EQ(metadata.request.headers.get_unique_text("accept"_str).unwrap().unwrap(),
+                  "image/avif"_str);
+        EXPECT_EQ(metadata.head.reason->to_str().unwrap(), "Saved"_str);
+        EXPECT_EQ(metadata.head.headers.get("x-raw"_str).unwrap()->as_slice(), raw.as_slice());
+        EXPECT_EQ(metadata.trailers.get_unique_text("x-final"_str).unwrap().unwrap(), "true"_str);
+        auto reader = (co_await saved->open(context.clone())).unwrap();
+        EXPECT_EQ((co_await reader.next()).unwrap().unwrap().as_slice(),
+                  "scoped content"_str.as_bytes());
+        EXPECT_TRUE((co_await reader.close()).is_ok());
+        (void)co_await transfer.control().close();
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+    EXPECT_EQ(tracker.snapshot().live_bytes, u64());
 }
 
 TEST(HttpDiskCache, EvictsUnpinnedEntriesWithinItsBudget) {

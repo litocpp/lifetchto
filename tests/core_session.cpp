@@ -31,7 +31,7 @@ struct StreamState {
     lf::Event                       changed;
     StreamState(lf::ByteQueue outgoing, lf::ByteQueue incoming)
         : outgoing(rstd::move(outgoing)), incoming(rstd::move(incoming)) {}
-    void stop(lf::StopReason reason) {
+    void stop(lf::StopReason reason) const {
         outgoing.fail(lf::stop_error(reason));
         incoming.fail(lf::stop_error(reason));
         changed.notify();
@@ -112,9 +112,9 @@ struct EchoState {
 struct EchoDriver {
     Arc<PhysicalState> physical;
     Arc<EchoState>     state { Arc<EchoState>::make() };
-    auto               run(lf::TransferContext context, lf::OutputSender<Endpoint> output)
+    auto               run(lf::TransferContext context, lf::OutputSender<Endpoint> output) const
         -> coro<lf::ProtocolCompletion>;
-    void request_stop(lf::StopReason reason) {
+    void request_stop(lf::StopReason reason) const {
         Option<Arc<StreamState>> stream;
         {
             auto f = state->stream.lock().unwrap();
@@ -122,7 +122,7 @@ struct EchoDriver {
         }
         if (stream.is_some()) (*stream)->stop(reason);
     }
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 } // namespace
 namespace rstd
@@ -140,7 +140,7 @@ struct Impl<lf::ManagedResource, PhysicalOwner> : ImplBase<PhysicalOwner> {
 } // namespace rstd
 namespace
 {
-auto EchoDriver::run(lf::TransferContext context, lf::OutputSender<Endpoint> output)
+auto EchoDriver::run(lf::TransferContext context, lf::OutputSender<Endpoint> output) const
     -> coro<lf::ProtocolCompletion> {
     auto out    = (co_await lf::ByteQueue::make(context.resources(), usize(8))).unwrap();
     auto in     = (co_await lf::ByteQueue::make(context.resources(), usize(8))).unwrap();

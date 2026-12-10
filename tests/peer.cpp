@@ -30,8 +30,8 @@ auto traffic_read(http::ResponseBody& body) -> coro<lifetchto::Result<usize>> {
 }
 struct TrafficSourceFailure {
     using Error = lifetchto::Error;
-    bool sent {};
-    auto next() -> coro<lifetchto::Result<Option<Bytes>>> {
+    mutable bool sent {};
+    auto         next() const -> coro<lifetchto::Result<Option<Bytes>>> {
         if (sent) co_return Err(Error::BodySource("upload stopped"_Str));
         sent = true;
         co_return Ok(Some(Bytes::copy_from_slice("abc"_bytes)));
@@ -76,10 +76,10 @@ auto descriptors() -> int {
 }
 struct Source {
     using Error = lifetchto::Error;
-    usize                         remaining { 3 };
+    mutable usize                 remaining { 3 };
     Arc<rstd::sync::Mutex<usize>> pulls;
     bool                          delayed {};
-    auto                          next() -> coro<lifetchto::Result<Option<Bytes>>> {
+    auto                          next() const -> coro<lifetchto::Result<Option<Bytes>>> {
         {
             auto n = pulls->lock().unwrap();
             ++*n;
@@ -684,8 +684,8 @@ namespace
 struct FailedSourceClose {
     using Error = lifetchto::Error;
     Arc<rstd::sync::Mutex<usize>> closes;
-    auto next() -> coro<lifetchto::Result<Option<Bytes>>> { co_return Ok(None()); }
-    auto close() -> coro<lifetchto::Result<empty>> {
+    auto next() const -> coro<lifetchto::Result<Option<Bytes>>> { co_return Ok(None()); }
+    auto close() const -> coro<lifetchto::Result<empty>> {
         {
             auto f = closes->lock().unwrap();
             ++*f;

@@ -17,7 +17,11 @@ namespace lifetchto::http
 namespace fs = rstd::fs;
 using rstd::path::PathBuf;
 using rstd::async::RuntimeHandle;
-using rstd::collections::HashMap;
+using rstd::alloc::ArcAllocator;
+using rstd::alloc::SharedAllocator;
+using ::alloc::collections::DefaultHashEqual;
+using rstd::string::SmallStr;
+using rstd::string::SmallString;
 using rstd::sync::Weak;
 using rstd::sync::atomic::Atomic;
 using rstd::sync::atomic::Ordering;
@@ -27,6 +31,12 @@ namespace
 using disk_format::checksum_bytes;
 using disk_format::initial_checksum;
 constexpr auto block_size = usize(64 * 1024);
+
+template<class T>
+using CacheVector = Vec<T, ArcAllocator>;
+template<class K, class V>
+using CacheMap =
+    rstd::collections::HashMap<K, V, rstd::hash::RandomState, DefaultHashEqual<K>, ArcAllocator>;
 
 auto disk_error(ref<str> operation, rstd::io::Error cause) -> Error {
     return Error::Extension(rstd::format("disk cache {}", operation),
@@ -42,11 +52,17 @@ auto disk_run(RuntimeHandle runtime, F function) -> coro<T> {
     co_return rstd::move(joined).unwrap();
 }
 
-auto persistent_key(ref<str> target, ref<str> partition, const Option<String>& name)
-    -> Option<String> {
+auto persistent_key(ref<str>              target,
+                    ref<str>              partition,
+                    const Option<String>& name,
+                    const ArcAllocator&   allocator) -> Option<SmallStr> {
     if (! name || name->is_empty()) return None();
-    return Some(rstd::format(
-        "{}:{}{}:{}{}", name->len(), name->as_str(), partition.len(), partition, target));
+    auto key = SmallString<SmallStr::inline_capacity, ArcAllocator>::make_in(allocator.clone());
+    rstd::fmt::Formatter formatter(key);
+    if (! formatter.write_fmt(rstd::fmt::Arguments::make(
+            "{}:{}{}:{}{}", name->len(), name->as_str(), partition.len(), partition, target)))
+        rstd::panic { "formatting the disk cache key failed" };
+    return Some(key.to_small_str_in(allocator.clone()));
 }
 
 struct CacheDirectory {
@@ -158,7 +174,7 @@ struct Entry {
     u64                 revision {};
     u64                 last_use {};
     bool                verified {};
-    Arc<empty>          pins { Arc<empty>::make() };
+    Arc<empty>          pins;
 };
 
 enum class WriteState
@@ -169,8 +185,10 @@ enum class WriteState
 };
 
 struct Pending {
-    CacheWriteSpec          spec;
-    String                  key;
+    SmallStr                key;
+    CacheMetadata           metadata;
+    u64                     generation;
+    Option<u64>             replacing;
     fs::File                file;
     Arc<Atomic<WriteState>> state;
     u64                     length {};
@@ -185,27 +203,42 @@ struct Retired {
 };
 
 struct DiskIndex {
-    CacheDirectory            directory;
-    DiskCacheOptions          options;
-    Option<fs::FileLock>      lock;
-    HashMap<u64, Entry>       entries;
-    HashMap<String, Vec<u64>> groups;
-    HashMap<u64, Pending>     pending;
-    Vec<Retired>              retired;
+    CacheDirectory                       directory;
+    DiskCacheOptions                     options;
+    Option<fs::FileLock>                 lock;
+    ArcAllocator                         allocator;
+    CacheMap<u64, Entry>                 entries;
+    CacheMap<SmallStr, CacheVector<u64>> groups;
+    CacheMap<u64, Pending>               pending;
+    CacheVector<Retired>                 retired;
     u64 total {}, clock {}, latest_invalidation {}, latest_clear {}, latest_shrink {},
         next_id { 1 };
+
+    DiskIndex(CacheDirectory       directory,
+              DiskCacheOptions     options,
+              Option<fs::FileLock> lock,
+              ArcAllocator         allocator)
+        : directory(rstd::move(directory)),
+          options(options),
+          lock(rstd::move(lock)),
+          allocator(rstd::move(allocator)),
+          entries(decltype(entries)::make_in(this->allocator.clone())),
+          groups(decltype(groups)::make_in(this->allocator.clone())),
+          pending(decltype(pending)::make_in(this->allocator.clone())),
+          retired(this->allocator.clone()) {}
 
     auto path(ref<str> kind, u64 id) const -> PathBuf {
         return PathBuf::from(rstd::format("{}{}", kind, id).as_str());
     }
 
-    auto ids(const String& key) const -> Vec<u64> {
+    auto ids(const SmallStr& key) const -> CacheVector<u64> {
         if (auto group = groups.get(key)) return (*group)->clone();
-        return {};
+        return CacheVector<u64>::make_in(allocator.clone());
     }
 
     void insert(u64 id, Entry entry) {
-        if (! groups.get(entry.value.key)) groups.insert(entry.value.key.clone(), {});
+        if (! groups.get(entry.value.key))
+            groups.insert(entry.value.key.clone(), CacheVector<u64>::make_in(allocator.clone()));
         auto group = groups.get_mut(entry.value.key);
         (*group)->push(u64(id));
         entries.insert(id, rstd::move(entry));
@@ -328,7 +361,7 @@ struct DiskIndex {
                                   : make_room(extra, item.key.as_str());
         if (room.is_ok()) return Ok(true);
         auto error = rstd::move(room).unwrap_err();
-        if (! capacity_failure(error) || item.spec.generation >= latest_shrink)
+        if (! capacity_failure(error) || item.generation >= latest_shrink)
             return Err(rstd::move(error));
         rstd_try(discard_pending(id));
         return Ok(false);
@@ -430,11 +463,11 @@ struct DiskIndex {
     }
 
     auto restore(u64 id, const PathBuf& sidecar) -> Result<empty> {
-        auto    file = rstd_try(directory.read_regular(sidecar, options.max_metadata));
-        Vec<u8> raw;
+        auto            file = rstd_try(directory.read_regular(sidecar, options.max_metadata));
+        CacheVector<u8> raw(allocator.clone());
         rstd_try(rstd::io::read_to_end_limited(file, raw, options.max_metadata),
                  disk_error("read metadata"_str, rstd::move(_e)));
-        auto value  = rstd_try(disk_format::decode(raw.as_slice()));
+        auto       value         = rstd_try(disk_format::decode(raw.as_slice(), allocator));
         const auto sidecar_bytes = u64(raw.len().to_primitive());
         auto       weight        = value.length.checked_add(sidecar_bytes);
         if (value.body != id || ! weight || *weight > u64(options.max_bytes.to_primitive()) ||
@@ -453,15 +486,21 @@ struct DiskIndex {
         auto used = total.checked_add(*weight);
         if (! used) return Err(Error::Capacity());
         total = *used;
-        insert(id, Entry { rstd::move(value), sidecar_bytes, {}, id, false });
+        insert(id,
+               Entry { rstd::move(value),
+                       sidecar_bytes,
+                       {},
+                       id,
+                       false,
+                       Arc<empty>::make_in(allocator.clone()) });
         return Ok(empty {});
     }
 
     auto recover() -> Result<empty> {
-        Vec<u64> bodies;
+        CacheVector<u64> bodies(allocator.clone());
         rstd_try(directory.enumerate([&](ref<str> name) -> Result<empty> {
             if (auto id = file_number(name, "entry-"_str)) {
-                next_id     = rstd::cmp::max(next_id, *id + u64(1));
+                next_id           = rstd::cmp::max(next_id, *id + u64(1));
                 const auto file   = PathBuf::from(name);
                 auto       result = restore(*id, file);
                 if (result.is_err()) rstd_try(directory.erase(file));
@@ -483,29 +522,36 @@ struct DiskIndex {
 
 struct DiskCacheState {
     RuntimeHandle                runtime;
+    ArcAllocator                 allocator;
     rstd::sync::Mutex<DiskIndex> index;
     Atomic<bool>                 closing { false };
     DiskCacheState(RuntimeHandle runtime, DiskIndex index)
-        : runtime(rstd::move(runtime)), index(rstd::move(index)) {}
+        : runtime(rstd::move(runtime)),
+          allocator(index.allocator.clone()),
+          index(rstd::move(index)) {}
 };
 
 namespace
 {
-auto read_block(const fs::File& file, u64 offset, usize length) -> Result<Vec<u8>> {
-    Vec<u8> buffer;
+auto read_block(const fs::File& file, u64 offset, usize length, const ArcAllocator& allocator)
+    -> Result<CacheVector<u8>> {
+    auto buffer = rstd_try(CacheVector<u8>::try_with_capacity_in(length, allocator.clone()),
+                           Err(Error::Capacity()));
     buffer.resize(length, u8());
     rstd_try(file.read_exact_at(buffer.deref_mut(), offset),
              disk_error("read body"_str, rstd::move(_e)));
     return Ok(rstd::move(buffer));
 }
 
-auto verify_body(const fs::File& file, const disk_format::Record& value, const Cancellation& stop)
-    -> Result<empty> {
+auto verify_body(const fs::File&            file,
+                 const disk_format::Record& value,
+                 const Cancellation&        stop,
+                 const ArcAllocator&        allocator) -> Result<empty> {
     auto checksum = initial_checksum;
     for (u64 offset; offset < value.length;) {
         if (stop.is_canceled()) return Err(Error::Canceled());
         auto length = rstd::cmp::min(value.length - offset, u64(block_size.to_primitive()));
-        auto bytes  = rstd_try(read_block(file, offset, usize(length.to_primitive())));
+        auto bytes  = rstd_try(read_block(file, offset, usize(length.to_primitive()), allocator));
         checksum    = checksum_bytes(checksum, bytes.as_slice());
         offset += length;
     }
@@ -516,6 +562,7 @@ auto verify_body(const fs::File& file, const disk_format::Record& value, const C
 
 struct DiskSnapshotData {
     RuntimeHandle runtime;
+    ArcAllocator  allocator;
     CacheMetadata metadata;
     fs::File      file;
     u64           length;
@@ -542,24 +589,28 @@ struct DiskReadState {
 struct DiskReader {
     Arc<DiskReadState> state;
     auto               next() const -> coro<Result<Option<Bytes>>> {
-        return disk_run(
-            state->runtime.clone(), [reader = state.clone()]() -> Result<Option<Bytes>> {
-                auto cursor = reader->cursor.lock().unwrap();
-                if (reader->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
-                if (! cursor->snapshot) return Ok(None());
-                const auto& snapshot = *cursor->snapshot;
-                if (cursor->offset == snapshot.length) {
-                    cursor->snapshot.reset();
-                    return Ok(None());
-                }
-                auto length = rstd::cmp::min(snapshot.length - cursor->offset,
-                                             u64(block_size.to_primitive()));
-                auto bytes  = rstd_try(
-                    read_block(snapshot.file, cursor->offset, usize(length.to_primitive())));
-                if (reader->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
-                cursor->offset += length;
-                return Ok(Some(Bytes::from_vec(rstd::move(bytes))));
-            });
+        return disk_run(state->runtime.clone(),
+                        [reader = state.clone()]() -> Result<Option<Bytes>> {
+                            auto cursor = reader->cursor.lock().unwrap();
+                            if (reader->canceled.load(Ordering::Acquire))
+                                return Err(Error::Canceled());
+                            if (! cursor->snapshot) return Ok(None());
+                            const auto& snapshot = *cursor->snapshot;
+                            if (cursor->offset == snapshot.length) {
+                                cursor->snapshot.reset();
+                                return Ok(None());
+                            }
+                            auto length = rstd::cmp::min(snapshot.length - cursor->offset,
+                                                         u64(block_size.to_primitive()));
+                            auto bytes  = rstd_try(read_block(snapshot.file,
+                                                              cursor->offset,
+                                                              usize(length.to_primitive()),
+                                                              snapshot.allocator));
+                            if (reader->canceled.load(Ordering::Acquire))
+                                return Err(Error::Canceled());
+                            cursor->offset += length;
+                            return Ok(Some(Bytes::from_vec(rstd::move(bytes))));
+                        });
     }
     auto trailers() const -> Result<Option<lihttpto::Headers>> {
         if (state->canceled.load(Ordering::Acquire)) return Err(Error::Canceled());
@@ -641,20 +692,20 @@ auto commit_pending(const DiskCacheState&     cache,
     if (! pending) return Err(Error::Closed());
     auto& item = **pending;
     if (state.load(Ordering::Acquire) == WriteState::Aborted) return Err(Error::Canceled());
-    if (item.spec.generation < index->latest_invalidation) return Ok(CommitResult::Conflict);
+    if (item.generation < index->latest_invalidation) return Ok(CommitResult::Conflict);
     Option<u64> previous;
     for (auto match : index->ids(item.key)) {
         const auto& entry = **index->entries.get(match);
-        if (! same_variant(entry.value.metadata, item.spec.metadata)) continue;
-        if (entry.revision > item.spec.generation) return Ok(CommitResult::Conflict);
+        if (! same_variant(entry.value.metadata, item.metadata)) continue;
+        if (entry.revision > item.generation) return Ok(CommitResult::Conflict);
         previous = Some(match);
     }
-    if (item.spec.replacing && item.spec.replacing != previous) return Ok(CommitResult::Conflict);
+    if (item.replacing && item.replacing != previous) return Ok(CommitResult::Conflict);
     auto record = disk_format::Record {
-        item.key.clone(), item.spec.metadata.clone(), id, item.length, item.checksum
+        item.key.clone(), item.metadata.clone(), id, item.length, item.checksum
     };
-    record.metadata.trailers = rstd::move(trailers);
-    auto data                = rstd_try(disk_format::encode(record));
+    record.metadata.trailers = trailers.clone_in(index->allocator);
+    auto data                = rstd_try(disk_format::encode(record, index->allocator));
     if (data.len() > index->options.max_metadata) return Err(Error::TooLarge());
     if (! rstd_try(index->reserve_pending(id, u64(data.len().to_primitive()))))
         return Ok(CommitResult::Conflict);
@@ -682,7 +733,13 @@ auto commit_pending(const DiskCacheState&     cache,
     }
     (void)index->pending.remove(id);
     auto revision = ++index->clock;
-    index->insert(id, Entry { rstd::move(record), sidecar_bytes, revision, revision, true });
+    index->insert(id,
+                  Entry { rstd::move(record),
+                          sidecar_bytes,
+                          revision,
+                          revision,
+                          true,
+                          Arc<empty>::make_in(index->allocator.clone()) });
     return Ok(CommitResult::Published);
 }
 } // namespace
@@ -772,8 +829,9 @@ namespace lifetchto::http
 {
 auto DiskSnapshot::open(TransferContext context) const -> coro<Result<ResponseBody>> {
     if (context.cancellation().is_canceled()) co_return Err(Error::Canceled());
-    co_return Ok(ResponseBody::from_source(Arc<rstd::dyn<ResponseSource>>::make(
-        DiskReader { Arc<DiskReadState>::make(value.clone()) })));
+    co_return Ok(ResponseBody::from_source(Arc<rstd::dyn<ResponseSource>>::make_in(
+        value->allocator.clone(),
+        DiskReader { Arc<DiskReadState>::make_in(value->allocator.clone(), value.clone()) })));
 }
 
 DiskCache::DiskCache(Arc<DiskCacheState> state): state_(rstd::move(state)) {
@@ -782,8 +840,10 @@ DiskCache::DiskCache(DiskCache&&) noexcept                    = default;
 auto DiskCache::operator=(DiskCache&&) noexcept -> DiskCache& = default;
 DiskCache::~DiskCache()                                       = default;
 
-auto open_disk_index(RuntimeHandle runtime, CacheDirectory directory, DiskCacheOptions options)
-    -> Result<Arc<DiskCacheState>> {
+auto open_disk_index(RuntimeHandle    runtime,
+                     CacheDirectory   directory,
+                     DiskCacheOptions options,
+                     SharedAllocator  allocator) -> Result<Arc<DiskCacheState>> {
     if (options.max_metadata == usize())
         return Err(Error::InvalidOptions("invalid disk cache capacity"_Str));
     auto file = rstd_try(
@@ -793,26 +853,45 @@ auto open_disk_index(RuntimeHandle runtime, CacheDirectory directory, DiskCacheO
     auto locked = rstd_try(fs::FileLock::try_acquire(rstd::move(file), fs::FileLockMode::Exclusive),
                            disk_error("lock directory"_str, rstd::move(_e)));
     if (! locked) return Err(Error::Busy());
-    DiskIndex index { rstd::move(directory), options, rstd::move(locked) };
+    ArcAllocator owner;
+    if (allocator.as_ref() != ::alloc::allocator_ref(::alloc::GLOBAL)) {
+        auto control =
+            rstd_try(Arc<empty>::try_make_in(rstd::move(allocator)), Err(Error::Capacity()));
+        owner = control.allocator_owner();
+    }
+    DiskIndex index(rstd::move(directory), options, rstd::move(locked), owner.clone());
     rstd_try(index.recover());
-    return Ok(Arc<DiskCacheState>::make(rstd::move(runtime), rstd::move(index)));
+    return Ok(
+        Arc<DiskCacheState>::make_in(rstd::move(owner), rstd::move(runtime), rstd::move(index)));
 }
 
 auto DiskCache::open(RuntimeHandle runtime, fs::Dir directory, DiskCacheOptions options)
     -> coro<Result<DiskCache>> {
+    return open_in(rstd::move(runtime), rstd::move(directory), {}, options);
+}
+
+auto DiskCache::open_in(RuntimeHandle    runtime,
+                        fs::Dir          directory,
+                        SharedAllocator  allocator,
+                        DiskCacheOptions options) -> coro<Result<DiskCache>> {
 #if defined(__unix__) || defined(__APPLE__)
-    return disk_run(
-        runtime.clone(),
-        [runtime = runtime.clone(), directory = rstd::move(directory), options]() mutable {
-            return open_disk_index(
-                       rstd::move(runtime), { {}, Some(rstd::move(directory)) }, options)
-                .map([](Arc<DiskCacheState> state) {
-                    return DiskCache(rstd::move(state));
-                });
-        });
+    return disk_run(runtime.clone(),
+                    [runtime   = runtime.clone(),
+                     directory = rstd::move(directory),
+                     options,
+                     allocator = rstd::move(allocator)]() mutable {
+                        return open_disk_index(rstd::move(runtime),
+                                               { {}, Some(rstd::move(directory)) },
+                                               options,
+                                               rstd::move(allocator))
+                            .map([](Arc<DiskCacheState> state) {
+                                return DiskCache(rstd::move(state));
+                            });
+                    });
 #else
     (void)runtime;
     (void)directory;
+    (void)allocator;
     (void)options;
     co_return Err(Error::Unsupported("enumeration of an open directory is unavailable"_Str));
 #endif
@@ -820,25 +899,35 @@ auto DiskCache::open(RuntimeHandle runtime, fs::Dir directory, DiskCacheOptions 
 
 auto DiskCache::open(RuntimeHandle runtime, PathBuf directory, DiskCacheOptions options)
     -> coro<Result<DiskCache>> {
-    return disk_run(
-        runtime.clone(),
-        [runtime   = runtime.clone(),
-         directory = rstd::move(directory),
-         options]() mutable -> Result<DiskCache> {
-            rstd_try(fs::create_dir_all(directory.as_path()),
-                     disk_error("create directory"_str, rstd::move(_e)));
+    return open_in(rstd::move(runtime), rstd::move(directory), {}, options);
+}
+
+auto DiskCache::open_in(RuntimeHandle    runtime,
+                        PathBuf          directory,
+                        SharedAllocator  allocator,
+                        DiskCacheOptions options) -> coro<Result<DiskCache>> {
+    return disk_run(runtime.clone(),
+                    [runtime   = runtime.clone(),
+                     directory = rstd::move(directory),
+                     options,
+                     allocator = rstd::move(allocator)]() mutable -> Result<DiskCache> {
+                        rstd_try(fs::create_dir_all(directory.as_path()),
+                                 disk_error("create directory"_str, rstd::move(_e)));
 #if defined(__unix__) || defined(__APPLE__)
-            auto root   = rstd_try(fs::Dir::open(directory.as_path()),
-                                   disk_error("open directory"_str, rstd::move(_e)));
-            auto source = CacheDirectory { {}, Some(rstd::move(root)) };
+                        auto root   = rstd_try(fs::Dir::open(directory.as_path()),
+                                               disk_error("open directory"_str, rstd::move(_e)));
+                        auto source = CacheDirectory { {}, Some(rstd::move(root)) };
 #else
             auto source = CacheDirectory { rstd::move(directory), None() };
 #endif
-            return open_disk_index(rstd::move(runtime), rstd::move(source), options)
-                .map([](Arc<DiskCacheState> state) {
-                    return DiskCache(rstd::move(state));
-                });
-        });
+                        return open_disk_index(rstd::move(runtime),
+                                               rstd::move(source),
+                                               options,
+                                               rstd::move(allocator))
+                            .map([](Arc<DiskCacheState> state) {
+                                return DiskCache(rstd::move(state));
+                            });
+                    });
 }
 
 auto DiskCache::clone() const -> DiskCache {
@@ -846,7 +935,7 @@ auto DiskCache::clone() const -> DiskCache {
 }
 
 auto DiskCache::store() const -> Arc<rstd::dyn<CacheStore>> {
-    return Arc<rstd::dyn<CacheStore>>::make(clone());
+    return Arc<rstd::dyn<CacheStore>>::make_in(state_->allocator.clone(), clone());
 }
 
 auto invalidate_body(Arc<DiskCacheState> state, u64 id, u64 checksum) -> coro<Result<bool>> {
@@ -875,8 +964,10 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
             (void)index->make_room(u64());
             CacheLookup result { index->clock, {}, index->options.max_bytes != usize() };
             if (! result.writable) return Ok(rstd::move(result));
-            auto address =
-                persistent_key(key.target.as_str(), key.partition.as_str(), key.persistent_scope);
+            auto address = persistent_key(key.target.as_str(),
+                                          key.partition.as_str(),
+                                          key.persistent_scope,
+                                          index->allocator);
             if (! address) return Ok(rstd::move(result));
             for (auto id : index->ids(*address)) {
                 auto entry = index->entries.get_mut(id);
@@ -889,7 +980,7 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
                     continue;
                 }
                 if (! item.verified) {
-                    auto verified = verify_body(*opened, item.value, stop);
+                    auto verified = verify_body(*opened, item.value, stop, index->allocator);
                     if (verified.is_err()) {
                         if (stop.is_canceled()) return Err(Error::Canceled());
                         rstd_try(index->remove(id));
@@ -899,18 +990,22 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
                 }
                 item.last_use = ++index->clock;
                 auto snapshot =
-                    Arc<DiskSnapshotData>::make(DiskSnapshotData { state->runtime.clone(),
-                                                                   item.value.metadata.clone(),
-                                                                   rstd::move(opened).unwrap(),
-                                                                   item.value.length,
-                                                                   item.pins.clone() });
-                result.candidates.push(CacheEntry(
-                    id,
-                    Arc<rstd::dyn<CacheSnapshot>>::make(DiskSnapshot { rstd::move(snapshot) }),
-                    Some(Arc<rstd::dyn<Fn<coro<Result<bool>>()>>>::make(
-                        [state = state.clone(), id, checksum = item.value.checksum] {
-                            return invalidate_body(state.clone(), id, checksum);
-                        }))));
+                    Arc<DiskSnapshotData>::make_in(state->allocator.clone(),
+                                                   DiskSnapshotData { state->runtime.clone(),
+                                                                      state->allocator.clone(),
+                                                                      item.value.metadata.clone(),
+                                                                      rstd::move(opened).unwrap(),
+                                                                      item.value.length,
+                                                                      item.pins.clone() });
+                result.candidates.push(
+                    CacheEntry(id,
+                               Arc<rstd::dyn<CacheSnapshot>>::make_in(
+                                   state->allocator.clone(), DiskSnapshot { rstd::move(snapshot) }),
+                               Some(Arc<rstd::dyn<Fn<coro<Result<bool>>()>>>::make_in(
+                                   state->allocator.clone(),
+                                   [state = state.clone(), id, checksum = item.value.checksum] {
+                                       return invalidate_body(state.clone(), id, checksum);
+                                   }))));
             }
             return Ok(rstd::move(result));
         });
@@ -925,29 +1020,38 @@ auto DiskCache::begin_write(CacheWriteSpec spec, TransferContext context) const
          stop  = context.cancellation()]() mutable -> Result<CacheWriter> {
             auto index = state->index.lock().unwrap();
             rstd_try(cache_available(*state, stop));
-            auto address = persistent_key(
-                spec.key.target.as_str(), spec.key.partition.as_str(), spec.key.persistent_scope);
+            auto address = persistent_key(spec.key.target.as_str(),
+                                          spec.key.partition.as_str(),
+                                          spec.key.persistent_scope,
+                                          index->allocator);
             if (! address)
                 return Err(Error::Unsupported("request has no persistent cache scope"_Str));
             if (spec.metadata.request.method.as_ref() != spec.key.method.as_str())
                 return Err(Error::Contract("cache key and metadata use different methods"_Str));
             if (index->options.max_bytes == usize() || spec.generation < index->latest_clear) {
-                auto write_state = Arc<Atomic<WriteState>>::make(WriteState::Discarded);
-                return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make(
+                auto write_state = Arc<Atomic<WriteState>>::make_in(state->allocator.clone(),
+                                                                    WriteState::Discarded);
+                return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make_in(
+                    state->allocator.clone(),
                     DiskTransaction { state.clone(), rstd::move(write_state), u64() })));
             }
             (void)index->clean_pending();
             if (index->next_id == u64::MAX) return Err(Error::Capacity());
-            auto id          = index->next_id++;
-            auto file        = rstd_try(index->directory.create(index->path("part-"_str, id)),
-                                        disk_error("create body"_str, rstd::move(_e)));
-            auto write_state = Arc<Atomic<WriteState>>::make(WriteState::Active);
-            index->pending.insert(id,
-                                  Pending { rstd::move(spec),
-                                            address.take().unwrap(),
-                                            rstd::move(file),
-                                            write_state.clone() });
-            return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make(
+            auto id   = index->next_id++;
+            auto file = rstd_try(index->directory.create(index->path("part-"_str, id)),
+                                 disk_error("create body"_str, rstd::move(_e)));
+            auto write_state =
+                Arc<Atomic<WriteState>>::make_in(state->allocator.clone(), WriteState::Active);
+            index->pending.insert(
+                id,
+                Pending { address.take().unwrap(),
+                          disk_format::own_metadata(rstd::move(spec.metadata), index->allocator),
+                          spec.generation,
+                          spec.replacing,
+                          rstd::move(file),
+                          write_state.clone() });
+            return Ok(CacheWriter(Arc<rstd::dyn<CacheTransaction>>::make_in(
+                state->allocator.clone(),
                 DiskTransaction { state.clone(), rstd::move(write_state), id })));
         });
 }
@@ -970,12 +1074,13 @@ auto DiskCache::update(u64             id,
                 index->latest_invalidation > generation)
                 return Ok(CommitResult::Conflict);
             const auto& original = (*entry)->value;
-            auto        record   = disk_format::Record { original.key.clone(),
-                                                         rstd::move(metadata),
-                                                         original.body,
-                                                         original.length,
-                                                         original.checksum };
-            Vec<u64>    replaced;
+            auto record = disk_format::Record { original.key.clone(),
+                                                disk_format::own_metadata(rstd::move(metadata),
+                                                                          index->allocator),
+                                                original.body,
+                                                original.length,
+                                                original.checksum };
+            CacheVector<u64> replaced(index->allocator.clone());
             for (auto other_id : index->ids(record.key)) {
                 if (other_id == id) continue;
                 const auto& other = **index->entries.get(other_id);
@@ -983,7 +1088,7 @@ auto DiskCache::update(u64             id,
                 if (other.revision > generation) return Ok(CommitResult::Conflict);
                 replaced.push(u64(other_id));
             }
-            auto data = rstd_try(disk_format::encode(record));
+            auto data = rstd_try(disk_format::encode(record, index->allocator));
             if (data.len() > index->options.max_metadata) return Err(Error::TooLarge());
             auto room = index->make_room(u64(data.len().to_primitive()), record.key.as_str());
             if (room.is_err()) {
@@ -1014,7 +1119,8 @@ auto DiskCache::invalidate(CacheTarget target, TransferContext context) const
                         rstd_try(cache_available(*state, stop));
                         auto key = persistent_key(target.target.as_str(),
                                                   target.partition.as_str(),
-                                                  target.persistent_scope);
+                                                  target.persistent_scope,
+                                                  index->allocator);
                         if (! key) return Ok(empty {});
                         index->latest_invalidation = ++index->clock;
                         for (auto id : index->ids(*key)) rstd_try(index->remove(id));

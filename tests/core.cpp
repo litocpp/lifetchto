@@ -31,7 +31,7 @@ struct Command {
     Duration work { Duration::from_millis(u64(20)) };
     Duration cleanup { Duration::from_millis(u64(10)) };
     bool     reject {};
-    auto     run(lf::TransferContext context, lf::OutputSender<String> output)
+    auto     run(lf::TransferContext context, lf::OutputSender<String> output) const
         -> coro<lf::ProtocolCompletion> {
         {
             auto f = stats->lock().unwrap();
@@ -56,11 +56,11 @@ struct Command {
         }
         co_return lf::ProtocolCompletion { Ok(empty {}), lf::RemoteOutcome::Confirmed };
     }
-    void request_stop(lf::StopReason) {
+    void request_stop(lf::StopReason) const {
         auto f     = stats->lock().unwrap();
         f->stopped = true;
     }
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> {
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> {
         {
             auto f = stats->lock().unwrap();
             ++f->releases;
@@ -116,7 +116,8 @@ namespace
 {
 struct TwoChannels {
     Stats first, second;
-    auto run(lf::TransferContext context, lf::OutputSender<empty>) -> coro<lf::ProtocolCompletion> {
+    auto  run(lf::TransferContext context, lf::OutputSender<empty>) const
+        -> coro<lf::ProtocolCompletion> {
         auto a = context.resources()
                      .attach(usize(1),
                              Arc<rstd::dyn<lf::ManagedResource>>::make(Channel { first.clone() }))
@@ -130,11 +131,11 @@ struct TwoChannels {
                                                String::make("second channel setup failed"_str))),
                                            lf::RemoteOutcome::NotDispatched };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 struct ChildAttempt {
-    auto run(lf::TransferContext context, lf::OutputSender<empty> output)
+    auto run(lf::TransferContext context, lf::OutputSender<empty> output) const
         -> coro<lf::ProtocolCompletion> {
         auto attempt = context.begin_attempt();
         if (attempt.is_err())
@@ -142,11 +143,11 @@ struct ChildAttempt {
                                                lf::RemoteOutcome::NotDispatched };
         co_return lf::ProtocolCompletion { output.publish(empty {}), lf::RemoteOutcome::Confirmed };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 struct ParentAttempt {
-    auto run(lf::TransferContext context, lf::OutputSender<usize> output)
+    auto run(lf::TransferContext context, lf::OutputSender<usize> output) const
         -> coro<lf::ProtocolCompletion> {
         usize completed {};
         for (int i = 0; i < 3; ++i) {
@@ -160,8 +161,8 @@ struct ParentAttempt {
         co_return lf::ProtocolCompletion { output.publish(completed),
                                            lf::RemoteOutcome::Confirmed };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 } // namespace
 TEST(FailureReport, FormatsMessageAndDebugSeparately) {
@@ -222,7 +223,8 @@ TEST(TransferError, ConnectMoveKeepsNativeCode) {
 struct DiagnosticFailure {
     int* drops;
     bool publish;
-    auto run(lf::TransferContext, lf::OutputSender<empty> output) -> coro<lf::ProtocolCompletion> {
+    auto run(lf::TransferContext, lf::OutputSender<empty> output) const
+        -> coro<lf::ProtocolCompletion> {
         if (publish) output.publish(empty {}).unwrap();
         co_return lf::ProtocolCompletion {
             Err(lf::Error::Connect(rstd::io::Error::with_source(
@@ -231,8 +233,8 @@ struct DiagnosticFailure {
             lf::RemoteOutcome::Unknown
         };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> {
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> {
         co_return Err(lf::Error::BodySource("cleanup failed"_Str));
     }
 };
@@ -240,7 +242,7 @@ struct DiagnosticFailure {
 struct OwnedCloseFailure {
     int* drops;
     int* releases;
-    auto run(lf::TransferContext, lf::OutputSender<empty>) -> coro<lf::ProtocolCompletion> {
+    auto run(lf::TransferContext, lf::OutputSender<empty>) const -> coro<lf::ProtocolCompletion> {
         co_return lf::ProtocolCompletion { Err(lf::Error::Closed()),
                                            lf::RemoteOutcome::NotDispatched };
     }
@@ -323,7 +325,7 @@ TEST(TransferCore, UnregisteredCloseObserversDoNotConsumeOwnedFailure) {
 
 struct FailingTask {
     int* drops;
-    auto run(lf::Cancellation) -> coro<lf::Result<empty>> {
+    auto run(lf::Cancellation) const -> coro<lf::Result<empty>> {
         co_await rstd::async::sleep(Duration::from_millis(u64(10)));
         co_return Err(lf::Error::Connect(rstd::io::Error::with_source(
             rstd::io::ErrorKind { rstd::io::ErrorKind::BrokenPipe },
@@ -548,7 +550,7 @@ TEST(TransferCore, NestedScopesTransferAllErrorsBeyondDiagnosticLimit) {
 }
 
 struct MultipleCleanupFailures : OwnedCloseFailure {
-    auto run(lf::TransferContext context, lf::OutputSender<empty> output)
+    auto run(lf::TransferContext context, lf::OutputSender<empty> output) const
         -> coro<lf::ProtocolCompletion> {
         for (int i = 0; i < 3; ++i) {
             auto lease = context.resources()
@@ -868,7 +870,7 @@ TEST(TransferCore, ByteQueueTryReadPreservesPendingEofAndSingleReader) {
 namespace
 {
 struct DelayedCommand : Command {
-    auto run(lf::TransferContext context, lf::OutputSender<String> output)
+    auto run(lf::TransferContext context, lf::OutputSender<String> output) const
         -> coro<lf::ProtocolCompletion> {
         auto ready = co_await context.delay(Duration::from_millis(u64(15)));
         if (ready.is_err())
@@ -879,7 +881,7 @@ struct DelayedCommand : Command {
 };
 struct TokenTask {
     Stats stats;
-    auto  run(lf::Cancellation canceled) -> coro<lf::Result<empty>> {
+    auto  run(lf::Cancellation canceled) const -> coro<lf::Result<empty>> {
         (void)co_await canceled.stopped();
         co_await rstd::async::sleep(Duration::from_millis(u64(15)));
         {
@@ -891,15 +893,15 @@ struct TokenTask {
 };
 struct TaskCommand {
     Stats stats;
-    auto  run(lf::TransferContext context, lf::OutputSender<empty> output)
+    auto  run(lf::TransferContext context, lf::OutputSender<empty> output) const
         -> coro<lf::ProtocolCompletion> {
         auto task      = context.resources().spawn(TokenTask { stats.clone() }).unwrap();
         auto published = output.publish(empty {});
         auto done      = co_await context.delay(Duration::from_secs(u64(10)));
         co_return lf::ProtocolCompletion { rstd::move(done), lf::RemoteOutcome::Unknown };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 } // namespace
 TEST(TransferCore, CanceledOutputAndReportWaitCanBeResumed) {
@@ -1010,9 +1012,9 @@ namespace
 {
 struct SlowSource {
     Stats stats;
-    auto  next() -> coro<lf::Result<Option<lf::Bytes>>> { co_return Ok(None()); }
-    void  cancel() { stats->lock().unwrap()->stopped = true; }
-    auto  close() -> coro<lf::Result<empty>> {
+    auto  next() const -> coro<lf::Result<Option<lf::Bytes>>> { co_return Ok(None()); }
+    void  cancel() const { stats->lock().unwrap()->stopped = true; }
+    auto  close() const -> coro<lf::Result<empty>> {
         ++stats->lock().unwrap()->releases;
         co_await rstd::async::sleep(Duration::from_millis(u64(12)));
         ++stats->lock().unwrap()->closed;

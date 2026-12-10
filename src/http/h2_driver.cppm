@@ -37,7 +37,7 @@ struct H2Io {
 };
 struct H2Wake {
     H2Io*               io;
-    Vec<Arc<H2Stream>>* streams;
+    Vec<Box<H2Stream>>* streams;
     EventWait           changed;
     Option<H2Timer>     timer;
     using Output = empty;
@@ -59,7 +59,7 @@ struct H2Wake {
                 ready             = true;
             }
         }
-        for (const auto& stream : *self->streams) {
+        for (auto& stream : *self->streams) {
             if (stream->pulling.is_some()) {
                 auto next = rstd::future::poll(*stream->pulling, cx);
                 if (next.is_ready()) {
@@ -130,8 +130,8 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
         co_return empty {};
     }
     auto               session = rstd::move(created).unwrap();
-    Vec<Arc<H2Stream>> streams;
-    streams.push(Arc<H2Stream>::make(rstd::move(initial), client->options.expect_continue_timeout));
+    Vec<Box<H2Stream>> streams;
+    streams.push(Box<H2Stream>::make(rstd::move(initial), client->options.expect_continue_timeout));
     *streams[usize()]->work.body->connection_changed.lock().unwrap() = Some(slot->changed.clone());
     {
         auto s         = slot->fields.lock().unwrap();
@@ -157,8 +157,8 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
     auto            idle_deadline     = Instant::now() + client->options.idle_timeout;
     Option<Instant> shutdown_deadline;
     auto            find = [&](u32 id) -> H2Stream* {
-        for (const auto& stream : streams)
-            if (stream->id == id) return stream.as_ptr().as_raw_ptr();
+        for (auto& stream : streams)
+            if (stream->id == id) return stream.get();
         return nullptr;
     };
     auto queue_output = [&] {
@@ -191,7 +191,7 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
             for (auto& work : s->http2_pending) {
                 *work.body->connection_changed.lock().unwrap() = Some(slot->changed.clone());
                 streams.push(
-                    Arc<H2Stream>::make(rstd::move(work), client->options.expect_continue_timeout));
+                    Box<H2Stream>::make(rstd::move(work), client->options.expect_continue_timeout));
                 progress = true;
             }
             s->http2_pending.clear();
@@ -334,23 +334,25 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
                 wake(*shutdown_deadline);
         }
         if (! session.established() && ! closing) wake(settings_deadline);
-        for (const auto& owned : streams) {
-            auto& s = *owned;
-            bool  canceled, consumed;
+        for (auto& owned : streams) {
+            auto&           s = *owned;
+            bool            canceled, consumed;
+            Option<Instant> deadline;
             {
                 auto b         = s.work.body->fields.lock().unwrap();
                 canceled       = b->canceled || b->failed;
                 consumed       = b->consumed;
+                deadline       = b->deadline;
                 usize buffered = client->options.receive_window - b->queue->available();
                 if (buffered < s.buffered) session.consume(s.id, s.buffered - buffered);
                 s.buffered = buffered;
             }
-            if (! canceled && s.work.body->deadline.is_some()) {
-                if (now >= *s.work.body->deadline) {
+            if (! canceled && deadline.is_some()) {
+                if (now >= *deadline) {
                     s.work.body->cancel(StopReason::Deadline);
                     canceled = true;
                 } else
-                    wake(*s.work.body->deadline);
+                    wake(*deadline);
             }
             if (closing || canceled) {
                 if (fatal.is_some()) {
@@ -477,7 +479,7 @@ auto h2_driver(Arc<NativeState> client, Arc<Slot> slot, Connection connection, W
         if (! session.accepting()) {
             auto state         = slot->fields.lock().unwrap();
             state->http2_limit = usize();
-            for (const auto& s : streams)
+            for (auto& s : streams)
                 if (s->id == u32() && ! s->stopped) {
                     s->work.body->fail(http2_error(lihttpto::h2::Error::Stream(u32(), u32(7))));
                     h2_stop(*s);

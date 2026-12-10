@@ -4,7 +4,9 @@ export module lifetchto.http:disk_format;
 import :cache;
 using namespace rstd::prelude;
 using namespace rstd::literals;
+using rstd::alloc::ArcAllocator;
 using rstd::bytes::BytesMut;
+using rstd::string::SmallStr;
 
 export namespace lifetchto::http::disk_format
 {
@@ -17,7 +19,7 @@ auto checksum_bytes(u64 value, slice<u8> bytes) -> u64 {
 }
 
 struct Record {
-    String        key;
+    SmallStr      key;
     CacheMetadata metadata;
     u64           body;
     u64           length;
@@ -78,7 +80,8 @@ struct Writer {
 };
 
 struct Reader {
-    slice<u8> remaining;
+    slice<u8>           remaining;
+    const ArcAllocator& allocator;
 
     auto take(usize size) -> Result<slice<u8>> {
         if (size > remaining.len()) return Err(corrupt());
@@ -122,11 +125,12 @@ struct Reader {
     auto headers() -> Result<lihttpto::Headers> {
         auto count = rstd_try(number<u64>());
         if (count > u64(remaining.len().to_primitive() / (2 * sizeof(u64)))) return Err(corrupt());
-        lihttpto::Headers result;
+        auto result = lihttpto::Headers::make_in(allocator.clone());
         for (u64 i; i < count; ++i) {
             auto name  = rstd_try(text());
             auto value = rstd_try(field());
-            auto entry = rstd_try(lihttpto::Header::make(name, value), Err(corrupt()));
+            auto entry =
+                rstd_try(lihttpto::Header::make_in(name, value, allocator), Err(corrupt()));
             result.push(rstd::move(entry));
         }
         return Ok(rstd::move(result));
@@ -137,9 +141,21 @@ struct Reader {
 
 export namespace lifetchto::http::disk_format
 {
-auto encode(const Record& record) -> Result<Bytes> {
+auto own_metadata(CacheMetadata metadata, const ArcAllocator& allocator) -> CacheMetadata {
+    metadata.request.headers = metadata.request.headers.clone_in(allocator);
+    metadata.head.headers    = metadata.head.headers.clone_in(allocator);
+    if (metadata.head.reason)
+        metadata.head.reason = Some(metadata.head.reason->clone_in(allocator));
+    metadata.trailers = metadata.trailers.clone_in(allocator);
+    if (! metadata.variant.is_empty())
+        metadata.variant =
+            Bytes::copy_from_slice_in(metadata.variant.as_slice(), allocator.clone());
+    return metadata;
+}
+
+auto encode(const Record& record, const ArcAllocator& allocator) -> Result<Bytes> {
     const auto& metadata = record.metadata;
-    Writer      writer;
+    Writer      writer { BytesMut::make_in(allocator.clone()) };
     writer.append(magic.as_bytes());
     writer.number(record.body);
     writer.number(record.length);
@@ -167,12 +183,12 @@ auto encode(const Record& record) -> Result<Bytes> {
     return Ok(rstd::move(writer.bytes).freeze());
 }
 
-auto decode(slice<u8> bytes) -> Result<Record> {
+auto decode(slice<u8> bytes, const ArcAllocator& allocator) -> Result<Record> {
     constexpr auto footer_size = usize(sizeof(u64));
     if (bytes.len() < magic.as_bytes().len() + footer_size) return Err(corrupt());
     auto   size = bytes.len() - footer_size;
-    Reader reader { region(bytes, usize(), size) };
-    Reader footer { region(bytes, size, footer_size) };
+    Reader reader { region(bytes, usize(), size), allocator };
+    Reader footer { region(bytes, size, footer_size), allocator };
     auto   checksum = rstd_try(footer.number<u64>());
     if (checksum != checksum_bytes(initial_checksum, reader.remaining)) return Err(corrupt());
     auto header = rstd_try(reader.take(magic.as_bytes().len()));
@@ -199,7 +215,7 @@ auto decode(slice<u8> bytes) -> Result<Record> {
     Option<lihttpto::HeaderValue> reason;
     if (rstd_try(reader.flag())) {
         auto value = rstd_try(reader.field());
-        reason     = Some(rstd_try(lihttpto::HeaderValue::make(value), Err(corrupt())));
+        reason = Some(rstd_try(lihttpto::HeaderValue::make_in(value, allocator), Err(corrupt())));
     }
     auto response_fields = rstd_try(reader.headers());
     auto trailers        = rstd_try(reader.headers());
@@ -211,14 +227,15 @@ auto decode(slice<u8> bytes) -> Result<Record> {
 
     auto policy = lihttpto::CachePolicy::make(
         response_fields, request_time, response_time, Some(date_anchor));
-    return Ok(Record { String::make(key),
-                       { { rstd::move(url), rstd::move(method), rstd::move(request_fields) },
-                         { status, rstd::move(response_fields), version, rstd::move(reason) },
-                         rstd::move(trailers),
-                         rstd::move(policy),
-                         Bytes::copy_from_slice(variant) },
-                       body,
-                       length,
-                       body_checksum });
+    return Ok(Record {
+        SmallStr::make_in(key, allocator.clone()),
+        { { rstd::move(url), rstd::move(method), rstd::move(request_fields) },
+          { status, rstd::move(response_fields), version, rstd::move(reason) },
+          rstd::move(trailers),
+          rstd::move(policy),
+          variant.is_empty() ? Bytes {} : Bytes::copy_from_slice_in(variant, allocator.clone()) },
+        body,
+        length,
+        body_checksum });
 }
 } // namespace lifetchto::http::disk_format

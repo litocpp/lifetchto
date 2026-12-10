@@ -36,6 +36,14 @@ public:
     static auto open(rstd::async::RuntimeHandle runtime,
                      rstd::fs::Dir              directory,
                      DiskCacheOptions           options = {}) -> coro<Result<DiskCache>>;
+    static auto open_in(rstd::async::RuntimeHandle   runtime,
+                        rstd::path::PathBuf          directory,
+                        rstd::alloc::SharedAllocator allocator,
+                        DiskCacheOptions             options = {}) -> coro<Result<DiskCache>>;
+    static auto open_in(rstd::async::RuntimeHandle   runtime,
+                        rstd::fs::Dir                directory,
+                        rstd::alloc::SharedAllocator allocator,
+                        DiskCacheOptions             options = {}) -> coro<Result<DiskCache>>;
     auto        clone() const -> DiskCache;
     auto        store() const -> Arc<rstd::dyn<CacheStore>>;
     auto        lookup(CacheKey, TransferContext) const -> coro<Result<CacheLookup>>;

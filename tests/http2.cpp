@@ -59,8 +59,8 @@ auto h2_text(TestResponse& response) -> coro<lifetchto::Result<String>> {
 }
 struct H2Upload {
     using Error = lifetchto::Error;
-    usize remaining { 512 * 1024 };
-    auto  next() -> coro<lifetchto::Result<Option<Bytes>>> {
+    mutable usize remaining { 512 * 1024 };
+    auto          next() const -> coro<lifetchto::Result<Option<Bytes>>> {
         co_await rstd::async::sleep(Duration::from_millis(u64(1)));
         if (remaining == usize()) co_return Ok(None());
         auto count = rstd::cmp::min(remaining, usize(1024));
@@ -404,8 +404,8 @@ struct H2ClosingSource {
     using Error = lifetchto::Error;
     Arc<rstd::sync::Mutex<usize>> closes;
     bool                          failed {};
-    auto next() -> coro<lifetchto::Result<Option<Bytes>>> { co_return Ok(None()); }
-    auto close() -> coro<lifetchto::Result<empty>> {
+    auto next() const -> coro<lifetchto::Result<Option<Bytes>>> { co_return Ok(None()); }
+    auto close() const -> coro<lifetchto::Result<empty>> {
         {
             auto count = closes->lock().unwrap();
             ++*count;
@@ -493,8 +493,8 @@ struct H2UploadGate {
 struct H2PausedUpload {
     using Error = lifetchto::Error;
     Arc<rstd::sync::Mutex<H2UploadGate>> gate;
-    bool                                 sent {};
-    auto                                 next() -> coro<lifetchto::Result<Option<Bytes>>> {
+    mutable bool                         sent {};
+    auto                                 next() const -> coro<lifetchto::Result<Option<Bytes>>> {
         if (sent) co_return Ok(None());
         {
             auto state     = gate->lock().unwrap();

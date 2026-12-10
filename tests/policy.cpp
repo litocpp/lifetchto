@@ -248,17 +248,18 @@ struct ExchangeState {
     rstd::sync::Mutex<Option<h::BodyControl>> response { None<h::BodyControl>() };
 };
 struct Exchange {
-    h::ExchangeInput   input;
-    Script             script;
-    Arc<ExchangeState> state { Arc<ExchangeState>::make() };
-    auto               run(lf::TransferContext context, lf::OutputSender<h::ResponseMessage> output)
+    h::PreparedExchange   prepared;
+    mutable h::UploadBody body;
+    Script                script;
+    Arc<ExchangeState>    state { Arc<ExchangeState>::make() };
+    auto run(lf::TransferContext context, lf::OutputSender<h::ResponseMessage> output) const
         -> coro<lf::ProtocolCompletion>;
-    void request_stop(lf::StopReason reason) {
-        input.body.cancel();
+    void request_stop(lf::StopReason reason) const {
+        body.cancel();
         auto f = state->response.lock().unwrap();
         if (f->is_some()) (*f)->cancel(reason);
     }
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { return input.body.close(); }
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { return body.close(); }
 };
 struct Backend {
     Script             script;
@@ -293,7 +294,7 @@ struct Backend {
             return Err(lf::Rejected<h::ExchangeInput> {
                 lf::Error::Contract(String::make("foreign preparation"_str)), rstd::move(input) });
         return Ok(lf::PreparedOperation<h::ResponseMessage>::make(
-            Exchange { rstd::move(input), script.clone() }));
+            Exchange { rstd::move(input.prepared), rstd::move(input.body), script.clone() }));
     }
     void request_close() const { script->lock().unwrap()->closed = true; }
     auto close() const -> coro<lf::Result<empty>> {
@@ -455,7 +456,7 @@ auto ReadFailureSource::close() const -> coro<lf::Result<empty>> {
         rstd::io::ErrorKind { rstd::io::ErrorKind::BrokenPipe },
         Box<rstd::dyn<rstd::error::Error>>::make(BodyReadCause(*drops)))));
 }
-auto Exchange::run(lf::TransferContext context, lf::OutputSender<h::ResponseMessage> output)
+auto Exchange::run(lf::TransferContext context, lf::OutputSender<h::ResponseMessage> output) const
     -> coro<lf::ProtocolCompletion> {
     auto counted = context.begin_attempt();
     if (counted.is_err())
@@ -463,7 +464,7 @@ auto Exchange::run(lf::TransferContext context, lf::OutputSender<h::ResponseMess
                                            lf::RemoteOutcome::NotDispatched };
     Vec<u8> uploaded;
     for (;;) {
-        auto bytes = co_await input.body.next(usize(32));
+        auto bytes = co_await body.next(usize(32));
         if (bytes.is_err())
             co_return lf::ProtocolCompletion { Err(rstd::move(bytes).unwrap_err()),
                                                lf::RemoteOutcome::Unknown };
@@ -474,10 +475,10 @@ auto Exchange::run(lf::TransferContext context, lf::OutputSender<h::ResponseMess
     {
         auto f     = script->lock().unwrap();
         auto index = f->seen.len();
-        f->seen.push({ input.prepared.parts().clone(),
+        f->seen.push({ prepared.parts().clone(),
                        Bytes::copy_from_slice(uploaded.as_slice()),
-                       input.body.trailers().clone(),
-                       input.prepared.cache_directive() });
+                       body.trailers().clone(),
+                       prepared.cache_directive() });
         if (index < f->replies.len()) reply = rstd::move(f->replies[index]);
     }
     if (reply.connect_error)
@@ -486,18 +487,18 @@ auto Exchange::run(lf::TransferContext context, lf::OutputSender<h::ResponseMess
                 rstd::io::ErrorKind { rstd::io::ErrorKind::ConnectionRefused }))),
             reply.remote
         };
-    auto body    = h::ResponseBody::from_source(Arc<rstd::dyn<h::ResponseSource>>::make(
+    auto response_body = h::ResponseBody::from_source(Arc<rstd::dyn<h::ResponseSource>>::make(
         Source { { Arc<rstd::sync::Mutex<Cursor>>::make(Cursor {}) },
                  rstd::move(reply.data),
                  reply.source_error }));
-    auto control = body.completion();
+    auto control       = response_body.completion();
     {
         auto f = state->response.lock().unwrap();
         *f     = Some(control.clone());
     }
     auto sent = output.publish(
         { { lihttpto::StatusCode::make(reply.status).unwrap(), rstd::move(reply.headers), {}, {} },
-          rstd::move(body),
+          rstd::move(response_body),
           reply.cache });
     if (sent.is_err()) control.cancel();
     auto done = co_await control.wait();
@@ -1302,14 +1303,14 @@ TEST(HttpCache, StoresOnlyEndToEndResponseFields) {
 namespace
 {
 struct ContextDriver {
-    auto run(lf::TransferContext context, lf::OutputSender<lf::TransferContext> output)
+    auto run(lf::TransferContext context, lf::OutputSender<lf::TransferContext> output) const
         -> coro<lf::ProtocolCompletion> {
         auto published = output.publish(context.clone());
         auto done      = co_await context.delay(Duration::from_secs(u64(20)));
         co_return lf::ProtocolCompletion { rstd::move(done), lf::RemoteOutcome::NotApplicable };
     }
-    void request_stop(lf::StopReason) {}
-    auto release(lf::ReleaseContext) -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
+    void request_stop(lf::StopReason) const {}
+    auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> { co_return Ok(empty {}); }
 };
 auto metadata() -> h::CacheMetadata {
     auto                   req = request();
