@@ -54,7 +54,9 @@ struct ConnectFailure {
     Option<InitialPayloadProgress> initial_payload;
     auto progress() const -> ConnectProgress { return { stage, session_id, stream_id }; }
 };
-auto protocol_error(String message, Option<lihttpto::DecodeError> cause = {}) -> Error {
+template<class Cause = lihttpto::DecodeError>
+    requires Impled<Cause, rstd::error::Error>
+auto protocol_error(String message, Option<Cause> cause = {}) -> Error {
     Option<Box<rstd::dyn<rstd::error::Error>>> owned;
     if (cause.is_some())
         owned = Some(Box<rstd::dyn<rstd::error::Error>>::make(cause.take().unwrap()));

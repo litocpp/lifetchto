@@ -13,8 +13,7 @@ auto upload(Connection& connection, Work& work, const TransportOptions& options)
     -> coro<Result<empty>> {
     auto head = work.encoder.take_head();
     if (head.is_err())
-        co_return Err(
-            protocol_error(String::make("request head state"_str), None<lihttpto::DecodeError>()));
+        co_return Err(protocol_error("request head state"_Str, Some(head.unwrap_err())));
     {
         auto f        = work.body->fields.lock().unwrap();
         f->dispatched = true;
@@ -62,8 +61,8 @@ auto upload(Connection& connection, Work& work, const TransportOptions& options)
         }
         auto encoded = work.encoder.encode_piece(lihttpto::BodyFrame::Data(rstd::move(bytes)));
         if (encoded.is_err())
-            co_return Err(protocol_error(String::make("request body length mismatch"_str),
-                                         None<lihttpto::DecodeError>()));
+            co_return Err(
+                protocol_error("request body length mismatch"_Str, Some(encoded.unwrap_err())));
         auto piece = rstd::move(encoded).unwrap();
         auto sent  = co_await guarded(work.body.clone(),
                                       connection.send_body(rstd::move(piece.bytes),
@@ -77,16 +76,16 @@ auto upload(Connection& connection, Work& work, const TransportOptions& options)
     if (trailers.is_some()) {
         auto encoded = work.encoder.encode(lihttpto::BodyFrame::Trailers(trailers.take().unwrap()));
         if (encoded.is_err())
-            co_return Err(protocol_error(String::make("invalid upload trailers"_str),
-                                         None<lihttpto::DecodeError>()));
+            co_return Err(
+                protocol_error("invalid upload trailers"_Str, Some(encoded.unwrap_err())));
         auto sent = co_await guarded(
             work.body.clone(), connection.send(rstd::move(encoded).unwrap()), true);
         if (sent.is_err()) co_return Err(rstd::move(sent).unwrap_err());
     }
     auto last = work.encoder.finish();
     if (last.is_err())
-        co_return Err(protocol_error(String::make("request body ended before Content-Length"_str),
-                                     None<lihttpto::DecodeError>()));
+        co_return Err(protocol_error("request body ended before Content-Length"_Str,
+                                     Some(last.unwrap_err())));
     if (! last->is_empty()) {
         auto sent =
             co_await guarded(work.body.clone(), connection.send(rstd::move(last).unwrap()), true);

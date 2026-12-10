@@ -59,6 +59,62 @@ TEST(Http1Client, StreamsAndReusesConnection) {
     runtime.block_on(task());
 }
 
+namespace
+{
+struct EmptyUpload {
+    using Error = lifetchto::Error;
+    auto next() const -> coro<lifetchto::Result<Option<Bytes>>> { co_return Ok(None()); }
+};
+
+auto receive_until_closed(TcpListener listener) -> coro<empty> {
+    auto accepted = co_await listener.accept();
+    if (accepted.is_ok()) {
+        auto stream = rstd::move(rstd::get<0>(accepted.unwrap()));
+        for (;;) {
+            auto bytes = co_await stream.recv();
+            if (bytes.is_err() || bytes->is_empty()) break;
+        }
+        (void)co_await rstd::move(stream).close();
+    }
+    (void)co_await rstd::move(listener).close();
+    co_return empty {};
+}
+} // namespace
+
+TEST(Http1Client, ShortUploadRetainsEncoderError) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto task    = [&]() -> coro<empty> {
+        auto listener = TcpListener::bind(SocketAddr::ipv4_loopback(u16())).unwrap();
+        auto port     = listener.local_addr().unwrap().port();
+        auto server   = runtime.handle().spawn(receive_until_closed(rstd::move(listener)));
+        TestClientOptions options;
+        options.total_timeout = Some(Duration::from_secs(u64(2)));
+        auto client           = TestClient::make(runtime.handle(), rstd::move(options)).unwrap();
+        auto request =
+            TestRequest::make(rstd::format("http://127.0.0.1:{}/upload", port).as_str(), "POST"_str)
+                .unwrap();
+        request.body() = TestUploadBody::from_source(EmptyUpload {}, Some(u64(2)));
+        auto result    = co_await client.send(rstd::move(request));
+        EXPECT_TRUE(result.is_err());
+        if (result.is_err()) {
+            const auto& error = result.unwrap_err();
+            EXPECT_TRUE(error.is_Protocol());
+            EXPECT_EQ(rstd::format("{}", error), "request body ended before Content-Length"_str);
+            auto source = rstd::as<rstd::error::Error>(error).source();
+            EXPECT_TRUE(source.is_some());
+            if (source.is_some()) {
+                auto encoder = rstd::error::downcast_ref<lihttpto::ResponseError>(*source);
+                EXPECT_TRUE(encoder.is_some());
+                if (encoder.is_some()) EXPECT_EQ(**encoder, lihttpto::ResponseError::InvalidBody);
+            }
+        }
+        EXPECT_TRUE((co_await client.close()).is_ok());
+        EXPECT_TRUE((co_await rstd::move(server)).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(task());
+}
+
 struct ResolverStats {
     usize calls {}, completed {};
     bool  started {}, released {};
