@@ -142,7 +142,9 @@ struct Reader {
 export namespace lifetchto::http::disk_format
 {
 auto own_metadata(CacheMetadata metadata, const ArcAllocator& allocator) -> CacheMetadata {
+    metadata.request.url     = metadata.request.url.clone_in(allocator);
     metadata.request.headers = metadata.request.headers.clone_in(allocator);
+    metadata.policy.fields   = metadata.policy.fields.clone_in(allocator);
     metadata.head.headers    = metadata.head.headers.clone_in(allocator);
     if (metadata.head.reason)
         metadata.head.reason = Some(metadata.head.reason->clone_in(allocator));
@@ -194,14 +196,14 @@ auto decode(slice<u8> bytes, const ArcAllocator& allocator) -> Result<Record> {
     auto header = rstd_try(reader.take(magic.as_bytes().len()));
     if (header != magic.as_bytes()) return Err(corrupt());
 
-    auto body           = rstd_try(reader.number<u64>());
-    auto length         = rstd_try(reader.number<u64>());
-    auto body_checksum  = rstd_try(reader.number<u64>());
-    auto key            = rstd_try(reader.text());
-    auto url_text       = rstd_try(reader.text());
-    auto method_text    = rstd_try(reader.text());
-    auto url            = rstd_try(lihttpto::Url::parse_http(url_text), Err(corrupt()));
-    auto method         = rstd_try(lihttpto::Method::parse(method_text), Err(corrupt()));
+    auto body          = rstd_try(reader.number<u64>());
+    auto length        = rstd_try(reader.number<u64>());
+    auto body_checksum = rstd_try(reader.number<u64>());
+    auto key           = rstd_try(reader.text());
+    auto url_text      = rstd_try(reader.text());
+    auto method_text   = rstd_try(reader.text());
+    auto url    = rstd_try(lihttpto::Url::parse_http_in(url_text, allocator), Err(corrupt()));
+    auto method = rstd_try(lihttpto::Method::parse(method_text), Err(corrupt()));
     auto request_fields = rstd_try(reader.headers());
     auto status_value   = rstd_try(reader.number<u16>());
     auto status         = rstd_try(lihttpto::StatusCode::make(status_value), Err(corrupt()));
@@ -225,8 +227,8 @@ auto decode(slice<u8> bytes, const ArcAllocator& allocator) -> Result<Record> {
     auto variant         = rstd_try(reader.field());
     if (! reader.remaining.is_empty()) return Err(corrupt());
 
-    auto policy = lihttpto::CachePolicy::make(
-        response_fields, request_time, response_time, Some(date_anchor));
+    auto policy = lihttpto::CachePolicy::make_in(
+        response_fields, allocator, request_time, response_time, Some(date_anchor));
     return Ok(Record {
         SmallStr::make_in(key, allocator.clone()),
         { { rstd::move(url), rstd::move(method), rstd::move(request_fields) },
