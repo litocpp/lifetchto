@@ -46,12 +46,12 @@ class ProxyEndpoint {
 
 public:
     static auto make(lihttpto::Url url) -> Result<ProxyEndpoint>;
-    auto clone() const -> ProxyEndpoint { return ProxyEndpoint(state_.clone()); }
-    auto url() const -> const lihttpto::Url& { return state_->url; }
-    auto type() const -> ProxyType { return state_->type; }
-    auto port() const -> u16 { return state_->port; }
-    auto host_name() const -> String { return String::make(*state_->url.host_name()); }
-    auto username() const -> Option<slice<u8>> {
+    auto        clone() const -> ProxyEndpoint { return ProxyEndpoint(state_.clone()); }
+    auto        url() const -> const lihttpto::Url& { return state_->url; }
+    auto        type() const -> ProxyType { return state_->type; }
+    auto        port() const -> u16 { return state_->port; }
+    auto        host_name() const -> String { return String::make(*state_->url.host_name()); }
+    auto        username() const -> Option<slice<u8>> {
         return state_->username.is_some() ? Some(state_->username->as_slice()) : None<slice<u8>>();
     }
     auto password() const -> slice<u8> { return state_->password.as_slice(); }
@@ -88,9 +88,9 @@ public:
     static auto explicit_proxy(lihttpto::Url url) -> Result<ProxyOptions>;
     static auto system() -> Result<ProxyOptions>;
     static auto system(ProxyEnvironment environment) -> Result<ProxyOptions>;
-    auto clone() const -> ProxyOptions { return ProxyOptions(state_.clone()); }
-    auto mode() const -> ProxyMode { return state_->mode; }
-    auto enabled() const -> bool {
+    auto        clone() const -> ProxyOptions { return ProxyOptions(state_.clone()); }
+    auto        mode() const -> ProxyMode { return state_->mode; }
+    auto        enabled() const -> bool {
         return state_->http.is_some() || state_->https.is_some() || state_->all.is_some();
     }
     auto explicit_endpoint() const -> Option<ProxyEndpoint> {

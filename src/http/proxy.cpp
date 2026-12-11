@@ -26,8 +26,8 @@ auto ProxyEndpoint::credentials(ref<str> value) -> Vec<u8> {
 auto ProxyEndpoint::make(lihttpto::Url url) -> Result<ProxyEndpoint> {
     if (url.host().is_none() || url.host()->is_empty() || url.query().is_some() ||
         url.fragment().is_some() || (! url.path().is_empty() && url.path() != "/"_str))
-        return Err(Error::InvalidOptions(
-            "proxy requires an origin without path, query or fragment"_Str));
+        return Err(
+            Error::InvalidOptions("proxy requires an origin without path, query or fragment"_Str));
     auto scheme = url.scheme();
     if (scheme.is_none()) return Err(Error::InvalidOptions("proxy scheme is required"_Str));
     ProxyType type;
@@ -174,8 +174,7 @@ auto ProxyOptions::system(ProxyEnvironment environment) -> Result<ProxyOptions> 
                 return Err(Error::InvalidOptions(
                     "NO_PROXY supports only a complete wildcard or host suffix"_Str));
             auto authority = lihttpto::parse_authority(token.as_bytes());
-            auto canonical =
-                lihttpto::Url::parse_http(rstd::format("http://{}", token).as_str());
+            auto canonical = lihttpto::Url::parse_http(rstd::format("http://{}", token).as_str());
             if (authority.is_err() || canonical.is_err() ||
                 authority->kind == lihttpto::HostKind::Future)
                 return Err(Error::InvalidOptions(

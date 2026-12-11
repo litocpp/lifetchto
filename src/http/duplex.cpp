@@ -83,12 +83,12 @@ auto PendingDuplex::close() const -> coro<Arc<TransferReport>> {
 namespace lifetchto::http
 {
 struct NativeDuplexFields {
-    Option<DuplexChannel> channel;
-    Option<Connection>    connection;
-    Option<TaskControl>   connecting, reader, writer;
-    Option<Result<empty>> ready;
+    Option<DuplexChannel>  channel;
+    Option<Connection>     connection;
+    Option<TaskControl>    connecting, reader, writer;
+    Option<Result<empty>>  ready;
     Option<ResourcePermit> permit;
-    bool                  launched {};
+    bool                   launched {};
 };
 struct NativeDuplexState {
     Arc<BodyState>                        body { Arc<BodyState>::make(None<Instant>()) };
@@ -347,9 +347,9 @@ namespace lifetchto::http
 {
 auto NativeDuplexDriver::run(TransferContext context, OutputSender<DuplexStream> output) const
     -> coro<ProtocolCompletion> {
-    auto state            = operation->state.clone();
+    auto state = operation->state.clone();
     state->body->set_deadline(context.deadline());
-    auto attempt          = context.begin_attempt();
+    auto attempt = context.begin_attempt();
     if (attempt.is_err())
         co_return ProtocolCompletion { Err(rstd::move(attempt).unwrap_err()),
                                        RemoteOutcome::NotDispatched };

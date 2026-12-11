@@ -827,7 +827,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                             Some(connect_failure(Error::Timeout(),
                                                  ConnectProgress { stage, owner->id, s->driver.id },
                                                  f->initial_payload));
-                        f->stage = Some(stage);
+                        f->stage    = Some(stage);
                         f->failed   = true;
                         f->stopping = true;
                     } else
@@ -848,7 +848,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 if (s->driver.id != u32()) protocol->reset(s->driver.id);
                 s->driver.reset         = true;
                 s->driver.stop_deadline = Some(now + pool->native->options.tls_close_timeout);
-                progress         = true;
+                progress                = true;
             }
             if (! stopping && s->driver.id == u32() && protocol->accepting()) {
                 auto opened = protocol->open(s->driver.request);
@@ -860,7 +860,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                         f->stage     = Some(ConnectStage::ConnectQueued);
                     }
                     s->driver.request = {};
-                    progress   = true;
+                    progress          = true;
                 }
             }
             if (s->driver.stop_deadline.is_some()) {
@@ -946,7 +946,7 @@ auto tunnel_driver(Arc<TunnelPool> pool, Arc<TunnelSession> owner) -> coro<empty
                 if (count == usize() && ! ending) continue;
                 auto sent = protocol->send(s->driver.id, rstd::move(bytes), ending);
                 if (sent.is_err()) {
-                    auto stage  = initial ? s->connect_stage(f->stage) : ConnectStage::TunnelIo;
+                    auto stage = initial ? s->connect_stage(f->stage) : ConnectStage::TunnelIo;
                     f->error =
                         Some(connect_failure(http2_error(rstd::move(sent).unwrap_err()),
                                              ConnectProgress { stage, owner->id, s->driver.id },

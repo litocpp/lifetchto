@@ -14,13 +14,13 @@ struct DuplexAck {
     Event                              changed;
 };
 struct DuplexFields {
-    Option<DuplexWrite>   pending;
-    Option<Result<empty>> terminal;
-    Option<FailureReport> failure;
-    Option<Error>         write_error;
+    Option<DuplexWrite>    pending;
+    Option<Result<empty>>  terminal;
+    Option<FailureReport>  failure;
+    Option<Error>          write_error;
     Option<ResourcePermit> outgoing_permit;
-    bool                  owner_dropped {};
-    bool                  reading {}, writing {}, output_closed {}, released {}, taken {};
+    bool                   owner_dropped {};
+    bool                   reading {}, writing {}, output_closed {}, released {}, taken {};
 };
 struct DuplexState {
     ByteQueue                       incoming;
@@ -371,7 +371,7 @@ auto DuplexChannel::wait_finished() const -> coro<Result<empty>> {
 }
 void DuplexChannel::release_buffers() const {
     state_->stop(StopReason::OwnerClosed);
-    Option<DuplexWrite> pending;
+    Option<DuplexWrite>    pending;
     Option<ResourcePermit> permit;
     {
         auto f      = state_->fields.lock().unwrap();

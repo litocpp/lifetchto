@@ -128,16 +128,16 @@ struct ResourceObservation {
     rstd::sync::Mutex<Option<CleanupReport>> report { None<CleanupReport>() };
 };
 struct ResourceRecord {
-    Arc<rstd::dyn<ManagedResource>>        owner;
-    rstd::async::RuntimeHandle             runtime;
-    rstd::sync::Mutex<ResourceFlags>       flags { ResourceFlags {} };
-    Event                                  changed;
-    rstd::async::Mutex<empty>              join_gate { empty {} };
+    Arc<rstd::dyn<ManagedResource>>  owner;
+    rstd::async::RuntimeHandle       runtime;
+    rstd::sync::Mutex<ResourceFlags> flags { ResourceFlags {} };
+    Event                            changed;
+    rstd::async::Mutex<empty>        join_gate { empty {} };
     // The flags lock publishes the task, and join_gate serializes its waiters.
     mutable Option<rstd::async::JoinHandle<empty>> task;
     mutable Option<ResourcePermit>                 permit;
-    Arc<ResourceObservation>               observation { Arc<ResourceObservation>::make() };
-    Arc<CleanupState>                      cleanup;
+    Arc<ResourceObservation>                       observation { Arc<ResourceObservation>::make() };
+    Arc<CleanupState>                              cleanup;
     ResourceRecord(Arc<rstd::dyn<ManagedResource>> owner,
                    rstd::async::RuntimeHandle      runtime,
                    Arc<CleanupState>               parent,
@@ -155,10 +155,10 @@ auto take_resource_result(const Arc<ResourceRecord>& record) -> Option<Result<em
 auto wait_resource(Arc<ResourceRecord> record) -> coro<Result<empty>>;
 auto wait_resource_report(Arc<ResourceRecord> record) -> coro<CleanupReport>;
 struct UnregisteredClose {
-    Arc<rstd::dyn<ManagedResource>>     owner;
-    rstd::async::Mutex<empty>           gate { empty {} };
+    Arc<rstd::dyn<ManagedResource>>             owner;
+    rstd::async::Mutex<empty>                   gate { empty {} };
     mutable Option<coro<Result<empty>>::Future> task;
-    CloseOutcome                        outcome;
+    CloseOutcome                                outcome;
     mutable bool                                closed {};
     explicit UnregisteredClose(Arc<rstd::dyn<ManagedResource>> owner): owner(rstd::move(owner)) {}
 };
@@ -240,16 +240,16 @@ public:
     }
 };
 struct ScopeFields {
-    Vec<Arc<ResourceRecord>> entries;
+    Vec<Arc<ResourceRecord>>                 entries;
     Option<rstd::sync::Weak<ResourceRecord>> parent_record;
-    bool                     closed {};
+    bool                                     closed {};
 };
 struct ScopeState {
-    rstd::async::RuntimeHandle               runtime;
-    Arc<BudgetState>                         budget;
-    Cancellation                             cancellation;
-    rstd::sync::Mutex<ScopeFields>           fields { ScopeFields {} };
-    Arc<CleanupState>                        cleanup;
+    rstd::async::RuntimeHandle     runtime;
+    Arc<BudgetState>               budget;
+    Cancellation                   cancellation;
+    rstd::sync::Mutex<ScopeFields> fields { ScopeFields {} };
+    Arc<CleanupState>              cleanup;
     ScopeState(rstd::async::RuntimeHandle runtime,
                Arc<BudgetState>           budget,
                Option<Arc<CleanupState>>  parent = {})
@@ -280,8 +280,8 @@ public:
 };
 template<class D>
 struct TaskState {
-    rstd::sync::Mutex<Option<Arc<D>>>              work;
-    Cancellation                                   cancellation;
+    rstd::sync::Mutex<Option<Arc<D>>>                      work;
+    Cancellation                                           cancellation;
     mutable Option<rstd::async::JoinHandle<Result<empty>>> task;
     explicit TaskState(D work): work(Some(Arc<D>::make(rstd::move(work)))) {}
 };
@@ -404,18 +404,18 @@ export struct AttemptPermit {
     usize number;
 };
 struct OperationFields {
-    TransferPhase               phase { TransferPhase::Queued };
-    bool                        output_ready {};
-    Progress                    progress;
-    Option<Arc<TransferReport>> report;
+    TransferPhase                            phase { TransferPhase::Queued };
+    bool                                     output_ready {};
+    Progress                                 progress;
+    Option<Arc<TransferReport>>              report;
     Option<rstd::sync::Weak<ResourceRecord>> record;
 };
 struct OperationState {
-    Arc<ScopeState>                          scope;
-    Arc<AttemptBudget>                       attempts;
-    Option<Instant>                          deadline;
-    rstd::sync::Mutex<OperationFields>       fields { OperationFields {} };
-    Event                                    changed;
+    Arc<ScopeState>                    scope;
+    Arc<AttemptBudget>                 attempts;
+    Option<Instant>                    deadline;
+    rstd::sync::Mutex<OperationFields> fields { OperationFields {} };
+    Event                              changed;
     OperationState(Arc<ScopeState> scope, Arc<AttemptBudget> attempts, Option<Instant> deadline)
         : scope(rstd::move(scope)), attempts(rstd::move(attempts)), deadline(deadline) {}
 };
@@ -508,11 +508,11 @@ struct PreparedFlags {
 };
 template<class T>
 struct PreparedState {
-    Arc<rstd::dyn<ProtocolDriver<T>>>            driver;
-    rstd::sync::Mutex<PreparedFlags>             flags { PreparedFlags {} };
-    rstd::async::Mutex<empty>                    gate { empty {} };
+    Arc<rstd::dyn<ProtocolDriver<T>>>                    driver;
+    rstd::sync::Mutex<PreparedFlags>                     flags { PreparedFlags {} };
+    rstd::async::Mutex<empty>                            gate { empty {} };
     mutable Option<typename coro<Result<empty>>::Future> release;
-    CloseOutcome                                 outcome;
+    CloseOutcome                                         outcome;
     mutable bool                                         closed {};
     explicit PreparedState(Arc<rstd::dyn<ProtocolDriver<T>>> driver): driver(rstd::move(driver)) {}
 };
@@ -588,11 +588,11 @@ struct OutputFields {
 };
 template<class T>
 struct OutputState {
-    Arc<OperationState>                    operation;
-    Arc<rstd::dyn<ProtocolDriver<T>>>      driver;
-    rstd::sync::Mutex<OutputFields<T>>     fields { OutputFields<T> {} };
+    Arc<OperationState>                            operation;
+    Arc<rstd::dyn<ProtocolDriver<T>>>              driver;
+    rstd::sync::Mutex<OutputFields<T>>             fields { OutputFields<T> {} };
     mutable Option<rstd::async::JoinHandle<empty>> task;
-    rstd::async::Mutex<empty>              task_gate { empty {} };
+    rstd::async::Mutex<empty>                      task_gate { empty {} };
     explicit OutputState(Arc<OperationState> operation, Arc<rstd::dyn<ProtocolDriver<T>>> driver)
         : operation(rstd::move(operation)), driver(rstd::move(driver)) {}
 };
@@ -986,9 +986,9 @@ auto submit_operation(Arc<ScopeState>            parent,
             auto flags      = prepared.state_->flags.lock().unwrap();
             flags->accepted = true;
         }
-        record->permit    = Some(rstd::move(permit).unwrap());
+        record->permit                            = Some(rstd::move(permit).unwrap());
         operation->fields.lock().unwrap()->record = Some(record.downgrade());
-        output->task      = Some(parent->runtime.spawn_with([output = output.clone()]() mutable {
+        output->task = Some(parent->runtime.spawn_with([output = output.clone()]() mutable {
             return run_operation(rstd::move(output));
         }));
         f->entries.push(record.clone());

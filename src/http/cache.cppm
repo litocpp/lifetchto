@@ -10,13 +10,16 @@ auto cache_now() -> i64 {
     return rstd::time::SystemTime::now().as_unix_time().seconds;
 }
 struct CacheKey {
-    String     target;
-    String     method;
-    String     partition;
-    CacheScope scope;
+    String         target;
+    String         method;
+    String         partition;
+    CacheScope     scope;
     Option<String> persistent_scope;
-    auto       clone() const -> CacheKey {
-        return { target.clone(), method.clone(), partition.clone(), scope.clone(),
+    auto           clone() const -> CacheKey {
+        return { target.clone(),
+                 method.clone(),
+                 partition.clone(),
+                 scope.clone(),
                  persistent_scope.clone() };
     }
     auto matches(const CacheKey& other) const -> bool {
@@ -25,9 +28,9 @@ struct CacheKey {
     }
 };
 struct CacheTarget {
-    String     target;
-    String     partition;
-    CacheScope scope;
+    String         target;
+    String         partition;
+    CacheScope     scope;
     Option<String> persistent_scope;
 };
 struct CacheMetadata {

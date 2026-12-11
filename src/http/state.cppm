@@ -69,14 +69,14 @@ struct SlotFields {
 #endif
 };
 struct Slot {
-    String                        origin;
-    Option<Arc<Route>>            route;
-    Option<ProxyEndpoint>         proxy;
-    rstd::sync::Mutex<SlotFields> fields { SlotFields {} };
-    Event                         changed;
+    String                         origin;
+    Option<Arc<Route>>             route;
+    Option<ProxyEndpoint>          proxy;
+    rstd::sync::Mutex<SlotFields>  fields { SlotFields {} };
+    Event                          changed;
     mutable Option<TaskControl>    task;
     mutable Option<ResourcePermit> permit;
-    rstd::async::Mutex<empty>     join_gate { empty {} };
+    rstd::async::Mutex<empty>      join_gate { empty {} };
     Slot(String origin, Option<Arc<Route>> route, Option<ProxyEndpoint> proxy = {})
         : origin(rstd::move(origin)), route(rstd::move(route)), proxy(rstd::move(proxy)) {}
 };

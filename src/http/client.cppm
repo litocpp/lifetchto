@@ -180,17 +180,17 @@ private:
     auto state() const -> Arc<ExecutionObserverState> { return state_.clone(); }
 };
 struct ExecuteOptions {
-    TransferOptions           transfer;
-    Option<ExecutionPolicy>   policy;
-    Option<Routing>           routing;
-    String                    partition;
-    Option<ExecutionObserver> report;
-    Option<TotalTimeout>      total_timeout;
-    RequestCookies            cookies;
+    TransferOptions                        transfer;
+    Option<ExecutionPolicy>                policy;
+    Option<Routing>                        routing;
+    String                                 partition;
+    Option<ExecutionObserver>              report;
+    Option<TotalTimeout>                   total_timeout;
+    RequestCookies                         cookies;
     Option<Arc<rstd::dyn<CacheAdmission>>> cache_admission;
     bool                                   cache_after_redirect { true };
     Option<CacheReceipt>                   cache_receipt;
-    auto                      clone() const -> ExecuteOptions;
+    auto                                   clone() const -> ExecuteOptions;
 };
 struct ClientConfig {
     ExecutionPolicy       policy;

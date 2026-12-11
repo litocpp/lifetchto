@@ -60,10 +60,10 @@ auto same_route(const Option<Arc<Route>>& left, const Option<Arc<Route>>& right)
 }
 auto join_slot(Arc<Slot> slot) -> coro<Result<empty>>;
 struct AttemptData {
-    Arc<NativeState>      native;
+    Arc<NativeState> native;
     // Only the attempt coroutine or its subsequent release consumes the input.
     mutable Option<ExchangeInput> input;
-    Arc<BodyState>        body;
+    Arc<BodyState>                body;
     AttemptData(Arc<NativeState> native, ExchangeInput input)
         : native(rstd::move(native)),
           input(Some(rstd::move(input))),
@@ -101,8 +101,8 @@ auto perform_exchange(Arc<AttemptData> attempt, TransferContext context)
     auto  route     = prepared.target().route.clone();
     auto  resources = state->resources.resources();
     if (resources.is_err()) co_return Err(rstd::move(resources).unwrap_err());
-    auto deadline  = context.deadline();
-    auto body      = attempt->body.clone();
+    auto deadline = context.deadline();
+    auto body     = attempt->body.clone();
     body->set_deadline(deadline);
     CancelOnDrop      cancellation(body.clone());
     QueueGuard        queue { state.clone() };

@@ -184,7 +184,7 @@ struct LogicalFields {
     Option<BodyControl> body;
 };
 struct LogicalState {
-    Arc<ClientState>                 client;
+    Arc<ClientState> client;
     // The driver runs and releases in sequence. Rejection returns the request before either runs.
     mutable Option<ExecutionRequest> request;
     ExecuteOptions                   options;
@@ -507,7 +507,7 @@ struct TapSource {
     }
     auto close() const -> coro<Result<empty>> {
         (void)co_await state->body.close();
-        auto       closed  = state->body.take_close_result();
+        auto       closed = state->body.take_close_result();
         Vec<Error> errors;
         if (closed.is_some() && closed->is_err()) errors.push(rstd::move(*closed).unwrap_err());
         bool handed_off;
@@ -1086,8 +1086,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                             Some(i64(cached->metadata().policy.date_anchor)));
             metadata.request = request.parts.clone();
             metadata.variant = variant_key(metadata.policy.fields, metadata.request.headers);
-            auto head        = metadata.head.clone();
-            auto age         = metadata.policy.age(received);
+            auto       head  = metadata.head.clone();
+            auto       age   = metadata.policy.age(received);
             const bool admitted =
                 ! state->options.cache_admission ||
                 (*state->options.cache_admission)

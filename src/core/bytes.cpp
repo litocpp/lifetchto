@@ -6,10 +6,10 @@ using namespace rstd::literals;
 namespace lifetchto
 {
 struct UploadSourceState {
-    Arc<rstd::dyn<ByteSource>>          source;
-    rstd::async::Mutex<empty>           close_gate { empty {} };
+    Arc<rstd::dyn<ByteSource>>                  source;
+    rstd::async::Mutex<empty>                   close_gate { empty {} };
     mutable Option<coro<Result<empty>>::Future> release;
-    CloseOutcome                        outcome;
+    CloseOutcome                                outcome;
     mutable bool                                closed {};
     explicit UploadSourceState(Arc<rstd::dyn<ByteSource>> source): source(rstd::move(source)) {}
 };
@@ -105,13 +105,13 @@ struct UploadPlanFields {
     bool               opened {}, single_use {}, closing {};
 };
 struct UploadPlanState {
-    Option<Bytes>                             bytes;
-    Option<Arc<rstd::dyn<UploadFactory>>>     factory;
-    UploadMetadata                            metadata;
-    rstd::sync::Mutex<UploadPlanFields>       fields { UploadPlanFields {} };
-    rstd::async::Mutex<empty>                 close_gate { empty {} };
+    Option<Bytes>                                     bytes;
+    Option<Arc<rstd::dyn<UploadFactory>>>             factory;
+    UploadMetadata                                    metadata;
+    rstd::sync::Mutex<UploadPlanFields>               fields { UploadPlanFields {} };
+    rstd::async::Mutex<empty>                         close_gate { empty {} };
     mutable bool                                      closed {};
-    CloseOutcome                              outcome;
+    CloseOutcome                                      outcome;
     mutable Option<coro<Result<rstd::empty>>::Future> close_task;
 };
 

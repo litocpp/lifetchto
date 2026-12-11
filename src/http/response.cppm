@@ -28,12 +28,12 @@ struct ResponseCleanupFields {
     bool                  claimed {}, abandoned {};
 };
 struct ResponseReadState {
-    Arc<rstd::dyn<ResponseSource>>           source;
-    rstd::sync::Mutex<ResponseReadFields>    fields { ResponseReadFields {} };
-    Event                                    changed;
-    rstd::async::Mutex<empty>                close_gate { empty {} };
+    Arc<rstd::dyn<ResponseSource>>              source;
+    rstd::sync::Mutex<ResponseReadFields>       fields { ResponseReadFields {} };
+    Event                                       changed;
+    rstd::async::Mutex<empty>                   close_gate { empty {} };
     mutable Option<coro<Result<empty>>::Future> close_task;
-    rstd::sync::Mutex<ResponseCleanupFields> cleanup { ResponseCleanupFields {} };
+    rstd::sync::Mutex<ResponseCleanupFields>    cleanup { ResponseCleanupFields {} };
     mutable bool                                closed {};
     explicit ResponseReadState(Arc<rstd::dyn<ResponseSource>> source): source(rstd::move(source)) {}
 };

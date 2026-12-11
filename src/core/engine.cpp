@@ -425,9 +425,9 @@ auto EngineHandle::scope(ScopeOptions) const -> Result<TransferScope> {
     auto owner  = Arc<rstd::dyn<ManagedResource>>::make(ScopeResource { scope.clone() });
     auto record = Arc<ResourceRecord>::make(
         rstd::move(owner), parent->runtime.clone(), parent->cleanup.clone());
-    record->permit       = Some(rstd::move(permit).unwrap());
+    record->permit                               = Some(rstd::move(permit).unwrap());
     scope->fields.lock().unwrap()->parent_record = Some(record.downgrade());
-    auto admitted        = admit_resource(parent, record.clone());
+    auto admitted                                = admit_resource(parent, record.clone());
     if (admitted.is_err()) return Err(rstd::move(admitted).unwrap_err());
     return Ok(TransferScope(rstd::move(scope)));
 }
