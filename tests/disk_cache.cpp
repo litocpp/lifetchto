@@ -142,7 +142,7 @@ auto key(ref<str> url) -> http::CacheKey {
 
 auto write_spec(const http::CacheKey& key, u64 generation) -> http::CacheWriteSpec {
     lihttpto::RequestParts request { lihttpto::Url::parse_http(key.target.as_str()).unwrap(),
-                                     lihttpto::Method::parse("GET"_str).unwrap(),
+                                     lihttpto::Method::parse(key.method.as_str()).unwrap(),
                                      {} };
     lihttpto::ResponseHead head { lihttpto::StatusCode::make(u16(200)).unwrap(), {}, {}, {} };
     head.headers.add("Cache-Control"_str, "max-age=60"_str).unwrap();
@@ -509,6 +509,75 @@ TEST(HttpDiskCache, KeepsSnapshotsAndRejectsStaleAndCanceledWriters) {
                   usize(1));
         EXPECT_TRUE((co_await old_body.close()).is_ok());
         EXPECT_TRUE((co_await store.close()).is_ok());
+        (void)co_await transfer.control().close();
+        EXPECT_TRUE((co_await engine.close()).is_ok());
+        co_return empty {};
+    };
+    runtime.block_on(run());
+}
+
+TEST(HttpDiskCache, KeepsMethodsDistinctForAnOpaqueVariantAndInvalidatesTheirSharedTarget) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto run     = [&]() -> coro<empty> {
+        auto scratch = rstd::fs::TempDir::make("lifetchto-cache-methods"_str).unwrap();
+        auto engine  = Engine::make(runtime.handle()).unwrap();
+        auto transfer =
+            engine.submit(PreparedOperation<TransferContext>::make(ContextDriver {})).unwrap();
+        auto context    = (co_await transfer.output()).unwrap();
+        auto get_key    = key("https://example.test/resource"_str);
+        auto head_key   = get_key.clone();
+        head_key.method = "HEAD"_Str;
+        const array<const http::CacheKey*, 2> addresses { &get_key, &head_key };
+        const array<u8, 3>                    variant { u8(0), u8(255), u8('x') };
+        {
+            auto store =
+                (co_await http::DiskCache::open(runtime.handle(), PathBuf::from(scratch.path())))
+                    .unwrap();
+            for (const auto* address : addresses) {
+                auto lookup = (co_await store.lookup(address->clone(), context.clone())).unwrap();
+                EXPECT_TRUE(lookup.candidates.is_empty());
+                auto spec             = write_spec(*address, lookup.generation);
+                spec.metadata.variant = Bytes::copy_from_slice(variant.as_slice());
+                auto writer =
+                    (co_await store.begin_write(rstd::move(spec), context.clone())).unwrap();
+                if (address == &get_key)
+                    (co_await writer.write(Bytes::copy_from_slice("data"_str.as_bytes()),
+                                           context.clone()))
+                        .unwrap();
+                EXPECT_EQ((co_await writer.commit({}, context.clone())).unwrap(),
+                          http::CommitResult::Published);
+            }
+            (co_await store.close()).unwrap();
+        }
+        auto store =
+            (co_await http::DiskCache::open(runtime.handle(), PathBuf::from(scratch.path())))
+                .unwrap();
+        for (const auto* address : addresses) {
+            auto lookup = (co_await store.lookup(address->clone(), context.clone())).unwrap();
+            EXPECT_EQ(lookup.candidates.len(), usize(1));
+            const auto& entry = lookup.candidates[usize()];
+            EXPECT_EQ(entry.metadata().request.method.as_ref(), address->method.as_str());
+            EXPECT_EQ(entry.metadata().variant.as_slice(), variant.as_slice());
+            auto body = (co_await entry.open(context.clone())).unwrap();
+            if (address == &get_key)
+                EXPECT_EQ((co_await body.next()).unwrap().unwrap().as_slice(),
+                          "data"_str.as_bytes());
+            EXPECT_TRUE((co_await body.next()).unwrap().is_none());
+            EXPECT_TRUE((co_await body.close()).is_ok());
+        }
+        (co_await store.invalidate({ get_key.target.clone(),
+                                     get_key.partition.clone(),
+                                     get_key.scope.clone(),
+                                     get_key.persistent_scope.clone() },
+                                   context.clone()))
+            .unwrap();
+        EXPECT_TRUE((co_await store.lookup(get_key.clone(), context.clone()))
+                        .unwrap()
+                        .candidates.is_empty());
+        EXPECT_TRUE((co_await store.lookup(head_key.clone(), context.clone()))
+                        .unwrap()
+                        .candidates.is_empty());
+        (co_await store.close()).unwrap();
         (void)co_await transfer.control().close();
         EXPECT_TRUE((co_await engine.close()).is_ok());
         co_return empty {};

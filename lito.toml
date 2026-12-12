@@ -20,6 +20,7 @@ default = false
 
 [dependencies]
 rstd-std = { version = "0.1.13", pub = true }
+licache = { version = "0.1.0", condition = "feature.http" }
 lihttpto = { version = "0.1.4", pub = true, condition = "feature.http" }
 licrypto = { version = "0.2.2", features = ["openssl"], pub = true, condition = "feature.http && feature.tls" }
 
