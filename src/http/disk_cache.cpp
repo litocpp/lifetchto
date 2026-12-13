@@ -8,6 +8,14 @@ import licache;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
+namespace rstd
+{
+template<>
+struct Impl<licache::StopSource, lifetchto::Cancellation> : ImplBase<lifetchto::Cancellation> {
+    auto is_canceled() const -> bool { return this->self().is_canceled(); }
+};
+} // namespace rstd
+
 namespace lifetchto::http
 {
 namespace fs = rstd::fs;
@@ -45,12 +53,6 @@ auto cache_error(licache::Error error) -> Error {
     case Unsupported: return Error::Unsupported(String::make(error.operation));
     }
     rstd::panic { "unknown disk cache error" };
-}
-
-auto cache_stop(const Cancellation& stop) -> licache::Stop {
-    return { &stop, [](const void* context) {
-                return static_cast<const Cancellation*>(context)->is_canceled();
-            } };
 }
 
 auto cache_commit(licache::Result<licache::CommitResult> result) -> Result<CommitResult> {
@@ -170,22 +172,23 @@ struct DiskTransaction {
         return disk_run(
             state->runtime.clone(),
             [state = state.clone(), bytes = rstd::move(bytes), stop = context.cancellation()] {
-                return state->writer.write(bytes, cache_stop(stop)).map_err(cache_error);
+                return state->writer.write(bytes, licache::Stop::from_ref(stop))
+                    .map_err(cache_error);
             });
     }
     auto commit(lihttpto::Headers trailers, TransferContext context) const
         -> coro<Result<CommitResult>> {
-        return disk_run(
-            state->runtime.clone(),
-            [state    = state.clone(),
-             trailers = rstd::move(trailers),
-             stop     = context.cancellation()]() -> Result<CommitResult> {
-                if (stop.is_canceled()) return Err(Error::Canceled());
-                if (state->writer.discarded()) return Ok(CommitResult::Conflict);
-                auto data =
-                    rstd_try(disk_format::encode(state->metadata, trailers, state->allocator));
-                return cache_commit(state->writer.commit(rstd::move(data), cache_stop(stop)));
-            });
+        return disk_run(state->runtime.clone(),
+                        [state    = state.clone(),
+                         trailers = rstd::move(trailers),
+                         stop     = context.cancellation()]() -> Result<CommitResult> {
+                            if (stop.is_canceled()) return Err(Error::Canceled());
+                            if (state->writer.discarded()) return Ok(CommitResult::Conflict);
+                            auto data = rstd_try(
+                                disk_format::encode(state->metadata, trailers, state->allocator));
+                            return cache_commit(state->writer.commit(
+                                rstd::move(data), licache::Stop::from_ref(stop)));
+                        });
     }
     void request_abort() const { state->writer.request_abort(); }
     auto abort() const -> coro<Result<empty>> {
@@ -320,8 +323,8 @@ auto DiskCache::lookup(CacheKey key, TransferContext context) const -> coro<Resu
             const auto& allocator = database.allocator();
             auto        address   = persistent_key(
                 key.target.as_str(), key.partition.as_str(), key.persistent_scope, allocator);
-            auto lookup =
-                rstd_try(database.lookup(address, cache_stop(stop)), cache_error(rstd::move(_e)));
+            auto        lookup = rstd_try(database.lookup(address, licache::Stop::from_ref(stop)),
+                                          cache_error(rstd::move(_e)));
             CacheLookup result { lookup.generation, {}, lookup.writable };
             for (auto& candidate : lookup.candidates) {
                 if (stop.is_canceled()) return Err(Error::Canceled());
@@ -378,7 +381,7 @@ auto DiskCache::begin_write(CacheWriteSpec spec, TransferContext context) const
                                                          rstd::move(variant),
                                                          spec.generation,
                                                          spec.replacing,
-                                                         cache_stop(stop)),
+                                                         licache::Stop::from_ref(stop)),
                                     cache_error(rstd::move(_e)));
             auto data    = Arc<DiskWriteState>::make_in(
                 allocator.clone(),
@@ -395,21 +398,24 @@ auto DiskCache::update(u64             id,
                        u64             generation,
                        CacheMetadata   metadata,
                        TransferContext context) const -> coro<Result<CommitResult>> {
-    return disk_run(
-        state_->runtime.clone(),
-        [state = state_.clone(),
-         id,
-         generation,
-         metadata = rstd::move(metadata),
-         stop     = context.cancellation()]() -> Result<CommitResult> {
-            if (stop.is_canceled()) return Err(Error::Canceled());
-            const auto& database = state->database;
-            auto variant = rstd_try(disk_format::encode_variant(metadata, database.allocator()));
-            auto data =
-                rstd_try(disk_format::encode(metadata, metadata.trailers, database.allocator()));
-            return cache_commit(database.update(
-                id, generation, rstd::move(variant), rstd::move(data), cache_stop(stop)));
-        });
+    return disk_run(state_->runtime.clone(),
+                    [state = state_.clone(),
+                     id,
+                     generation,
+                     metadata = rstd::move(metadata),
+                     stop     = context.cancellation()]() -> Result<CommitResult> {
+                        if (stop.is_canceled()) return Err(Error::Canceled());
+                        const auto& database = state->database;
+                        auto        variant =
+                            rstd_try(disk_format::encode_variant(metadata, database.allocator()));
+                        auto data = rstd_try(
+                            disk_format::encode(metadata, metadata.trailers, database.allocator()));
+                        return cache_commit(database.update(id,
+                                                            generation,
+                                                            rstd::move(variant),
+                                                            rstd::move(data),
+                                                            licache::Stop::from_ref(stop)));
+                    });
 }
 
 auto DiskCache::invalidate(CacheTarget target, TransferContext context) const
@@ -421,7 +427,8 @@ auto DiskCache::invalidate(CacheTarget target, TransferContext context) const
                                           target.partition.as_str(),
                                           target.persistent_scope,
                                           state->database.allocator());
-            return state->database.invalidate(address, cache_stop(stop)).map_err(cache_error);
+            return state->database.invalidate(address, licache::Stop::from_ref(stop))
+                .map_err(cache_error);
         });
 }
 
