@@ -1,3 +1,11 @@
+<release version="0.1.5" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Use licache for HTTP DiskCache storage, streaming writes and cancellation.</li>
+      <li>Keep GET and HEAD entries separate while allowing a single invalidation to clear both.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.4" date="2026-12-11">
   <description>
     <ul>
