@@ -92,8 +92,10 @@ auto respond(liserveto::Request request, Calls& calls) -> coro<liserveto::Respon
     if (path == "/vary"_str) {
         ++calls.vary;
         auto variant  = lihttpto::header_text(request.head().headers, "X-Variant"_str).unwrap();
-        auto response = content(variant);
+        auto response = content(variant, "private, must-revalidate"_str);
         response.head.headers.add("Vary"_str, "X-Variant"_str).unwrap();
+        response.head.headers.add("Last-Modified"_str, "Wed, 21 Oct 2015 07:28:00 GMT"_str)
+            .unwrap();
         co_return Ok(rstd::move(response));
     }
     if (path == "/unchanged"_str || path == "/private-after-validation"_str) {
@@ -362,13 +364,15 @@ TEST(HttpDiskCache, ReopensFreshAndRevalidatesWithoutMixingVariantsOrPartitions)
                              shutdown.clone()));
         for (int pass = 0; pass != 3; ++pass) {
             auto session = co_await open_session(runtime.handle(), PathBuf::from(scratch.path()));
-            auto [fresh, fresh_report] = co_await get(session.client, port, "/fresh"_str);
+            auto [fresh, fresh_report] = co_await get(
+                session.client, port, "/fresh"_str, pass == 0 ? "warm"_str : "cool"_str);
             EXPECT_EQ(fresh.as_str(), "fresh"_str);
             EXPECT_EQ(fresh_report.from_cache(), pass > 0);
 
             auto [refreshed, revalidation] = co_await get(session.client, port, "/unchanged"_str);
             EXPECT_EQ(refreshed.as_str(), "validated body"_str);
             EXPECT_EQ(revalidation.from_cache(), pass > 0);
+            EXPECT_EQ(revalidation.fresh_until.is_some(), pass > 0);
             if (pass > 0)
                 EXPECT_EQ(revalidation.validation,
                           pass == 1 ? http::CacheValidation::Confirmed
@@ -377,11 +381,13 @@ TEST(HttpDiskCache, ReopensFreshAndRevalidatesWithoutMixingVariantsOrPartitions)
             auto [unstored, no_store_report] = co_await get(session.client, port, "/no-store"_str);
             EXPECT_EQ(unstored.as_str(), "unstored"_str);
             EXPECT_FALSE(no_store_report.from_cache());
+            EXPECT_FALSE(no_store_report.fresh_until.is_some());
 
             for (auto value : array<ref<str>, 2> { "warm"_str, "cool"_str }) {
                 auto [vary, report] = co_await get(session.client, port, "/vary"_str, value);
                 EXPECT_EQ(vary.as_str(), value);
                 EXPECT_EQ(report.from_cache(), pass > 0);
+                EXPECT_GT(report.fresh_until.unwrap_or(i64()), http::cache_now());
             }
             if (pass == 1) {
                 auto [isolated, report] =

@@ -596,9 +596,10 @@ struct CachedHop {
 };
 auto freshness_deadline(const lihttpto::CachePolicy&  policy,
                         i64                           now,
-                        const lihttpto::CacheControl& request) -> Option<i64> {
-    if (! policy.fresh(now, request)) return None();
-    auto limit = policy.lifetime();
+                        const lihttpto::CacheControl& request,
+                        bool                          heuristic) -> Option<i64> {
+    if (! policy.fresh(now, request, heuristic)) return None();
+    auto limit = policy.lifetime(heuristic);
     if (request.max_age) limit = rstd::cmp::min(limit, *request.max_age);
     return now.checked_add(limit - policy.age(now));
 }
@@ -901,13 +902,13 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                     metadata.policy.accepts_stale(now, request_cache, heuristic)) {
                     auto body = co_await cached->open(context.clone());
                     if (body.is_ok()) {
-                        cached_hop = Some(
-                            CachedHop { metadata.head.clone(),
-                                        metadata.policy.age(now),
-                                        rstd::move(body).unwrap(),
-                                        false,
-                                        freshness_deadline(metadata.policy, now, request_cache),
-                                        Some(cached->clone()) });
+                        cached_hop = Some(CachedHop {
+                            metadata.head.clone(),
+                            metadata.policy.age(now),
+                            rstd::move(body).unwrap(),
+                            false,
+                            freshness_deadline(metadata.policy, now, request_cache, heuristic),
+                            Some(cached->clone()) });
                         continue;
                     }
                     if (client->config.store_failure == StoreFailure::Fail ||
@@ -1095,7 +1096,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             auto fresh_until =
                 admitted ? freshness_deadline(metadata.policy,
                                               received,
-                                              lihttpto::CacheControl::parse(request.parts.headers))
+                                              lihttpto::CacheControl::parse(request.parts.headers),
+                                              permits_heuristic(head.status.value()))
                          : None<i64>();
             if (admitted && metadata.policy.fields.reusable &&
                 ! head.headers.contains("set-cookie"_str)) {
@@ -1173,8 +1175,11 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             (state->options.cache_after_redirect ||
              (redirects == usize() && ! redirect->is_some()));
         if (admitted && ! redirect->is_some())
-            message.cache.fresh_until = freshness_deadline(
-                origin_policy, received, lihttpto::CacheControl::parse(request.parts.headers));
+            message.cache.fresh_until =
+                freshness_deadline(origin_policy,
+                                   received,
+                                   lihttpto::CacheControl::parse(request.parts.headers),
+                                   permits_heuristic(status));
         if (eligible && cache_writable) {
             const auto& received_headers = message.head.headers;
             auto        headers          = lihttpto::cache_response_headers(received_headers);
