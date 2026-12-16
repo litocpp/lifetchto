@@ -1,3 +1,10 @@
+<release version="0.1.6" date="2026-12-16">
+  <description>
+    <ul>
+      <li>Apply the HTTP cache's heuristic freshness rules to CacheObservation::fresh_until for both network responses and cache hits.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.5" date="2026-12-13">
   <description>
     <ul>
