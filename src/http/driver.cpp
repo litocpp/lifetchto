@@ -130,8 +130,10 @@ auto read_response(Connection&                                      connection,
                    Work&                                            work,
                    const TransportOptions&                          options,
                    Option<rstd::async::coro<Result<Bytes>>::Future> initial) -> coro<Result<bool>> {
-    lihttpto::ResponseHeadDecoder head(
-        work.request.parts().method.clone(), options.head_limit, options.max_informational);
+    lihttpto::ResponseHeadDecoder                   head(work.request.parts().method.clone(),
+                                                         options.head_limit,
+                                                         options.max_informational,
+                                                         options.no_content_length);
     Option<rstd::boxed::Box<lihttpto::BodyDecoder>> decoder;
     Bytes                                           bytes;
     bool                                            reusable = false;

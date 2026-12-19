@@ -30,18 +30,21 @@ auto MemoryCookieJar::make(lihttpto::CookieOptions options) -> Result<MemoryCook
 auto MemoryCookieJar::jar() const -> Arc<rstd::dyn<CookieJar>> {
     return Arc<rstd::dyn<CookieJar>>::make(clone());
 }
-auto MemoryCookieJar::select(const lihttpto::Url& url, i64 now) const
+auto MemoryCookieJar::select(const lihttpto::Url&    url,
+                             i64                     now,
+                             lihttpto::CookieContext context) const
     -> Result<lihttpto::CookieHeader> {
     auto f = state_->fields.lock().unwrap();
     if (f->closed) return Err(Error::Closed());
-    return Ok(f->storage.select(url, now));
+    return Ok(f->storage.select(url, now, context));
 }
 auto MemoryCookieJar::store(const lihttpto::Url&       url,
                             const lihttpto::SetCookie& value,
-                            i64                        now) const -> Result<empty> {
+                            i64                        now,
+                            lihttpto::CookieContext    context) const -> Result<empty> {
     auto f = state_->fields.lock().unwrap();
     if (f->closed) return Err(Error::Closed());
-    (void)f->storage.store(value, url, now);
+    (void)f->storage.store(value, url, now, context);
     return Ok(empty {});
 }
 auto MemoryCookieJar::snapshot(i64 now) const -> Result<Vec<lihttpto::StoredCookie>> {

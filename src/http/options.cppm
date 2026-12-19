@@ -111,23 +111,24 @@ public:
 };
 #endif
 struct TransportOptions {
-    ProxyOptions            proxy;
-    TcpOptions              tcp;
-    Option<LowSpeedOptions> low_speed;
-    usize                   max_connections { 64 };
-    usize                   max_connections_per_origin { 6 };
-    usize                   max_idle { 16 };
-    usize                   max_idle_per_origin { 2 };
-    usize                   max_waiters { 128 };
-    usize                   receive_window { 65536 };
-    usize                   upload_window { 65536 };
-    usize                   head_limit { 65536 };
-    usize                   max_informational { 16 };
-    usize                   max_http2_streams { 128 };
-    Duration                connect_timeout { Duration::from_secs(u64(10)) };
-    Duration                idle_timeout { Duration::from_secs(u64(30)) };
-    Duration                tls_close_timeout { Duration::from_secs(u64(2)) };
-    Duration                expect_continue_timeout { Duration::from_secs(u64(1)) };
+    ProxyOptions              proxy;
+    TcpOptions                tcp;
+    Option<LowSpeedOptions>   low_speed;
+    usize                     max_connections { 64 };
+    usize                     max_connections_per_origin { 6 };
+    usize                     max_idle { 16 };
+    usize                     max_idle_per_origin { 2 };
+    usize                     max_waiters { 128 };
+    usize                     receive_window { 65536 };
+    usize                     upload_window { 65536 };
+    usize                     head_limit { 65536 };
+    usize                     max_informational { 16 };
+    lihttpto::NoContentLength no_content_length { lihttpto::NoContentLength::Reject };
+    usize                     max_http2_streams { 128 };
+    Duration                  connect_timeout { Duration::from_secs(u64(10)) };
+    Duration                  idle_timeout { Duration::from_secs(u64(30)) };
+    Duration                  tls_close_timeout { Duration::from_secs(u64(2)) };
+    Duration                  expect_continue_timeout { Duration::from_secs(u64(1)) };
     Option<rstd::sync::Arc<rstd::dyn<Resolver>>> resolver;
 #if LITO_FEAT_TLS
     Option<TlsProfile> tls;

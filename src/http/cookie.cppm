@@ -58,8 +58,12 @@ public:
     static auto make(lihttpto::CookieOptions options = {}) -> Result<MemoryCookieJar>;
     auto        clone() const -> MemoryCookieJar;
     auto        jar() const -> Arc<rstd::dyn<CookieJar>>;
-    auto        select(const lihttpto::Url&, i64 now) const -> Result<lihttpto::CookieHeader>;
-    auto store(const lihttpto::Url&, const lihttpto::SetCookie&, i64 now) const -> Result<empty>;
+    auto        select(const lihttpto::Url&, i64 now, lihttpto::CookieContext context = {}) const
+        -> Result<lihttpto::CookieHeader>;
+    auto store(const lihttpto::Url&,
+               const lihttpto::SetCookie&,
+               i64                     now,
+               lihttpto::CookieContext context = {}) const -> Result<empty>;
     auto snapshot(i64 now) const -> Result<Vec<lihttpto::StoredCookie>>;
     auto snapshot_all() const -> Result<Vec<lihttpto::StoredCookie>>;
     auto revision() const -> Result<Option<u64>>;
