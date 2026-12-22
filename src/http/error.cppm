@@ -91,8 +91,7 @@ template<>
 struct Impl<fmt::Debug, lifetchto::http::ConnectFailure>
     : Impl<fmt::Display, lifetchto::http::ConnectFailure> {};
 template<>
-struct Impl<error::Error, lifetchto::http::ConnectFailure>
-    : DefaultInImpl<error::Error, lifetchto::http::ConnectFailure> {};
+struct Impl<error::Error, lifetchto::http::ConnectFailure> {};
 } // namespace rstd
 namespace lifetchto::http
 {

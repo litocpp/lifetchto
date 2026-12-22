@@ -356,7 +356,7 @@ struct Impl<fmt::Display, BodyReadCause> : ImplBase<BodyReadCause> {
 template<>
 struct Impl<fmt::Debug, BodyReadCause> : Impl<fmt::Display, BodyReadCause> {};
 template<>
-struct Impl<error::Error, BodyReadCause> : DefaultInImpl<error::Error, BodyReadCause> {};
+struct Impl<error::Error, BodyReadCause> {};
 template<>
 struct Impl<h::ResponseSource, ReadFailureSource> : ImplBase<ReadFailureSource> {
     auto next() const { return this->self().next(); }

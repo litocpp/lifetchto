@@ -75,7 +75,7 @@ struct Impl<fmt::Display, lifetchto::Error> : ImplBase<lifetchto::Error> {
 template<>
 struct Impl<fmt::Debug, lifetchto::Error> : Impl<fmt::Display, lifetchto::Error> {};
 template<>
-struct Impl<error::Error, lifetchto::Error> : DefaultInImpl<error::Error, lifetchto::Error> {
+struct Impl<error::Error, lifetchto::Error> : ImplBase<lifetchto::Error> {
     auto source() const noexcept -> Option<error::ErrorRef>;
 };
 } // namespace rstd

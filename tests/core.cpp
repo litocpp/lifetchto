@@ -104,7 +104,7 @@ struct Impl<fmt::Display, OwnedConnectCause> : ImplBase<OwnedConnectCause> {
 template<>
 struct Impl<fmt::Debug, OwnedConnectCause> : Impl<fmt::Display, OwnedConnectCause> {};
 template<>
-struct Impl<error::Error, OwnedConnectCause> : DefaultInImpl<error::Error, OwnedConnectCause> {};
+struct Impl<error::Error, OwnedConnectCause> {};
 
 template<>
 struct Impl<lf::ManagedResource, Channel> : ImplBase<Channel> {

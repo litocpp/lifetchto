@@ -116,7 +116,7 @@ struct Impl<fmt::Debug, lifetchto::http::ProxyConnectFailure>
     : Impl<fmt::Display, lifetchto::http::ProxyConnectFailure> {};
 template<>
 struct Impl<error::Error, lifetchto::http::ProxyConnectFailure>
-    : DefaultInImpl<error::Error, lifetchto::http::ProxyConnectFailure> {
+    : ImplBase<lifetchto::http::ProxyConnectFailure> {
     auto source() const noexcept -> Option<error::ErrorRef> {
         if (this->self().transport.is_some())
             return Some(dyn<error::Error>::from_ref(*this->self().transport));
