@@ -34,7 +34,8 @@ auto close_tls(licrypto::tls::Stream stream, licrypto::tls::CloseMode mode) -> c
     co_return collect_errors(rstd::move(errors));
 }
 #endif
-void record_io_cleanup(const Arc<BodyState>& body, rstd::io::Result<empty> result) {
+void record_io_cleanup(const Arc<BodyState>&   body,
+                       rstd::io::Result<empty> result) noexcept(! rstd::panic_::can_unwind) {
     if (result.is_err()) body->record_cleanup(Err(Error::Connect(rstd::move(result).unwrap_err())));
 }
 
@@ -455,14 +456,14 @@ auto secure_connection(Connection&          connection,
     co_return Ok(empty {});
 }
 #endif
-auto connect_deadline(const TransportOptions& options, const BodyState& body) -> Instant {
+auto connect_deadline(const TransportOptions& options,
+                      const BodyState& body) noexcept(! rstd::panic_::can_unwind) -> Instant {
     auto result = Instant::now() + options.connect_timeout;
     if (auto deadline = body.deadline(); deadline.is_some() && *deadline < result)
         result = *deadline;
     return result;
 }
-auto close_dial(Arc<rstd::dyn<TcpDial>> dial, Arc<NativeState> client, Arc<BodyState> body)
-    -> coro<empty> {
+auto close_dial(Arc<rstd::dyn<TcpDial>> dial, Arc<BodyState> body) -> coro<empty> {
     auto result = co_await dial->close();
     if (result.is_err()) {
         auto f = body->fields.lock().unwrap();
@@ -484,16 +485,16 @@ auto connect_tcp(rstd::net::SocketAddr                address,
             rstd::future::by_ref(*finish), connect_stop(body.clone(), deadline).into_future());
         finish = None();
         if (connected.is_right()) {
-            co_await close_dial(dial.clone(), client.clone(), body.clone());
+            co_await close_dial(rstd::move(dial), rstd::move(body));
             co_return Err(rstd::move(connected).unwrap_right());
         }
         auto result = rstd::move(connected).unwrap_left();
         if (result.is_err()) {
-            co_await close_dial(dial.clone(), client.clone(), body.clone());
+            co_await close_dial(rstd::move(dial), rstd::move(body));
             co_return Err(rstd::move(result).unwrap_err());
         }
         auto stream = dial->into_stream();
-        if (stream.is_err()) co_await close_dial(dial.clone(), client.clone(), body.clone());
+        if (stream.is_err()) co_await close_dial(rstd::move(dial), rstd::move(body));
         co_return rstd::move(stream);
     }
     auto prepared = rstd::net::TcpStream::prepare_connect(address);
@@ -565,10 +566,7 @@ auto connect_native(Arc<NativeState>     client,
         co_return Err(Error::Unsupported(String::make("Unix sockets unavailable"_str)));
 #endif
     }
-    auto origin = url.http_origin().unwrap();
-    auto connect_host =
-        slot->proxy.is_some() ? slot->proxy->host_name() : String::make(*url.host_name());
-    auto connect_port = slot->proxy.is_some() ? slot->proxy->port() : origin.port;
+    auto                       origin = url.http_origin().unwrap();
     Vec<rstd::net::SocketAddr> addresses;
     if (slot->route.is_some() && (*slot->route)->endpoint_connector().is_some()) {
         auto prepared = (*(*slot->route)->endpoint_connector())->prepare();
@@ -579,23 +577,26 @@ auto connect_native(Arc<NativeState>     client,
             rstd::future::by_ref(*finishing), connect_stop(body.clone(), deadline).into_future());
         finishing = None();
         if (connected.is_right()) {
-            co_await close_dial(dial.clone(), client.clone(), body.clone());
+            co_await close_dial(rstd::move(dial), rstd::move(body));
             co_return Err(rstd::move(connected).unwrap_right());
         }
         auto result = rstd::move(connected).unwrap_left();
         if (result.is_err()) {
-            co_await close_dial(dial.clone(), client.clone(), body.clone());
+            co_await close_dial(rstd::move(dial), rstd::move(body));
             co_return Err(rstd::move(result).unwrap_err());
         }
         auto stream = dial->into_stream();
         if (stream.is_err()) {
-            co_await close_dial(dial.clone(), client.clone(), body.clone());
+            co_await close_dial(rstd::move(dial), rstd::move(body));
             co_return Err(rstd::move(stream).unwrap_err());
         }
         connection.tcp = Some(rstd::move(*stream));
     } else if (slot->route.is_some()) {
         for (auto address : (*slot->route)->addresses()) addresses.push(rstd::move(address));
     } else {
+        auto connect_host =
+            slot->proxy.is_some() ? slot->proxy->host_name() : String::make(*url.host_name());
+        auto connect_port = slot->proxy.is_some() ? slot->proxy->port() : origin.port;
         auto resolved =
             co_await resolve_endpoint(client.clone(), rstd::move(connect_host), connect_port);
         if (resolved.is_err()) co_return Err(rstd::move(resolved).unwrap_err());

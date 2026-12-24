@@ -4,7 +4,7 @@ using namespace rstd::prelude;
 
 namespace lifetchto::http
 {
-void BodyState::record_cleanup(Result<empty> result) const {
+void BodyState::record_cleanup(Result<empty> result) const noexcept(! rstd::panic_::can_unwind) {
     if (result.is_err())
         fields.lock().unwrap()->cleanup_errors.push(rstd::move(result).unwrap_err());
 }

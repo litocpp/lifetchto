@@ -134,7 +134,7 @@ struct AttemptReport {
     RemoteOutcome         remote;
     Progress              progress;
     Option<FailureReport> error;
-    auto                  clone() const -> AttemptReport;
+    auto                  clone() const noexcept(! rstd::panic_::can_unwind) -> AttemptReport;
 };
 struct ExecutionFacts {
     Option<lihttpto::RequestParts> request;

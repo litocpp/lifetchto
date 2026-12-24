@@ -12,21 +12,24 @@ export namespace lifetchto::http
 class BackendIdentity {
     Arc<empty> token_ { Arc<empty>::make() };
 
+    explicit BackendIdentity(Arc<empty> token) noexcept: token_(rstd::move(token)) {}
+
 public:
-    auto clone() const -> BackendIdentity {
-        BackendIdentity id;
-        id.token_ = token_.clone();
-        return id;
+    BackendIdentity() = default;
+    auto clone() const noexcept(noexcept(token_.clone())) -> BackendIdentity {
+        return BackendIdentity(token_.clone());
     }
-    auto matches(const BackendIdentity& other) const -> bool {
+    auto matches(const BackendIdentity& other) const noexcept -> bool {
         return Arc<empty>::ptr_eq(token_, other.token_);
     }
 };
 struct CacheScope {
     BackendIdentity backend;
     RouteChoice     routing;
-    auto            clone() const -> CacheScope { return { backend.clone(), routing.clone() }; }
-    auto            matches(const CacheScope& other) const -> bool;
+    auto            clone() const noexcept(! rstd::panic_::can_unwind) -> CacheScope {
+        return { backend.clone(), routing.clone() };
+    }
+    auto matches(const CacheScope& other) const noexcept -> bool;
 };
 class PreparedExchange {
     lihttpto::PreparedRequest request_;
@@ -68,17 +71,19 @@ public:
     }
 #if LITO_FEAT_HTTP2
     auto request_for_http2() const { return request_.http2_request(); }
-    auto http2_request() const -> const Option<lihttpto::h2::Request>& { return http2_; }
+    auto http2_request() const noexcept -> const Option<lihttpto::h2::Request>& { return http2_; }
     void set_http2(lihttpto::h2::Request request) { http2_ = Some(rstd::move(request)); }
 #endif
-    auto parts() const -> const lihttpto::RequestParts& { return request_.parts(); }
+    auto parts() const noexcept(noexcept(request_.parts())) -> const lihttpto::RequestParts& {
+        return request_.parts();
+    }
     auto encoder() const -> lihttpto::RequestEncoder { return request_.encoder(); }
-    auto backend_identity() const -> const BackendIdentity& { return backend_; }
-    auto upload() const -> const UploadMetadata& { return upload_; }
-    auto target() const -> const RouteChoice& { return route_; }
-    auto cache_directive() const -> CacheDirective { return cache_directive_; }
-    auto cache_scope() const -> const CacheScope& { return cache_; }
-    auto proxy() const -> const Option<ProxyEndpoint>& { return proxy_; }
+    auto backend_identity() const noexcept -> const BackendIdentity& { return backend_; }
+    auto upload() const noexcept -> const UploadMetadata& { return upload_; }
+    auto target() const noexcept -> const RouteChoice& { return route_; }
+    auto cache_directive() const noexcept -> CacheDirective { return cache_directive_; }
+    auto cache_scope() const noexcept -> const CacheScope& { return cache_; }
+    auto proxy() const noexcept -> const Option<ProxyEndpoint>& { return proxy_; }
     void set_proxy(Option<ProxyEndpoint> proxy) { proxy_ = rstd::move(proxy); }
     auto clone() const -> PreparedExchange;
 };
@@ -163,7 +168,9 @@ class BackendBinding {
               (Owned, (Arc<rstd::dyn<ExchangeBackend>> value;)),
               (Shared, (Arc<rstd::dyn<ExchangeBackend>> value;)))
 public:
-    auto backend() const -> Arc<rstd::dyn<ExchangeBackend>> {
+    auto backend() const
+        noexcept(noexcept(as_Owned().value.clone()) && noexcept(as_Shared().value.clone()))
+            -> Arc<rstd::dyn<ExchangeBackend>> {
         return is_Owned() ? as_Owned().value.clone() : as_Shared().value.clone();
     }
     auto clone() const -> BackendBinding {

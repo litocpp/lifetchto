@@ -27,7 +27,8 @@ class CookieBinding {
               (Owned, (Arc<rstd::dyn<CookieJar>> value;)),
               (Shared, (Arc<rstd::dyn<CookieJar>> value;)))
 public:
-    auto jar() const -> Arc<rstd::dyn<CookieJar>> {
+    auto jar() const noexcept(noexcept(as_Owned().value.clone()) &&
+                              noexcept(as_Shared().value.clone())) -> Arc<rstd::dyn<CookieJar>> {
         return is_Owned() ? as_Owned().value.clone() : as_Shared().value.clone();
     }
     auto clone() const -> CookieBinding { return is_Owned() ? Owned(jar()) : Shared(jar()); }

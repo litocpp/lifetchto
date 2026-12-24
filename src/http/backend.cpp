@@ -730,7 +730,7 @@ auto NativeBackend::take_close_result() const -> Option<Result<empty>> {
     return registration_->take_release_result();
 }
 
-auto CacheScope::matches(const CacheScope& other) const -> bool {
+auto CacheScope::matches(const CacheScope& other) const noexcept -> bool {
     if (! backend.matches(other.backend)) return false;
     if (routing.route.is_none() || other.routing.route.is_none())
         return routing.route.is_none() && other.routing.route.is_none();

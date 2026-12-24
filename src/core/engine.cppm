@@ -17,29 +17,29 @@ struct CancelState {
 };
 export class Cancellation {
     Arc<CancelState> state_ { Arc<CancelState>::make() };
-    static auto      wait(Arc<CancelState> state) -> coro<StopReason>;
+    explicit Cancellation(Arc<CancelState> state) noexcept: state_(rstd::move(state)) {}
+    static auto wait(Arc<CancelState> state) -> coro<StopReason>;
 
 public:
-    auto clone() const -> Cancellation {
-        Cancellation c;
-        c.state_ = state_.clone();
-        return c;
+    Cancellation() = default;
+    auto clone() const noexcept(noexcept(state_.clone())) -> Cancellation {
+        return Cancellation(state_.clone());
     }
     void cancel(StopReason reason = StopReason::Canceled) const;
-    auto reason() const -> Option<StopReason>;
-    auto is_canceled() const -> bool { return reason().is_some(); }
+    auto reason() const noexcept(noexcept(state_->fields.lock().unwrap())) -> Option<StopReason>;
+    auto is_canceled() const noexcept(noexcept(reason())) -> bool { return reason().is_some(); }
     auto stopped() const -> coro<StopReason> { return wait(state_.clone()); }
 };
-export auto stop_error(StopReason reason) -> Error;
-export auto remaining(Instant deadline) -> Duration;
+export auto stop_error(StopReason reason) noexcept(! rstd::panic_::can_unwind) -> Error;
+export auto remaining(Instant deadline) noexcept(! rstd::panic_::can_unwind) -> Duration;
 export struct CleanupReport {
     Vec<FailureReport> errors;
     usize              total_errors {};
-    auto               is_ok() const -> bool { return total_errors == usize(); }
-    auto               is_err() const -> bool { return ! is_ok(); }
-    auto               clone() const -> CleanupReport;
-    void               add(FailureReport error);
-    void               merge(CleanupReport report);
+    auto               is_ok() const noexcept -> bool { return total_errors == usize(); }
+    auto               is_err() const noexcept -> bool { return ! is_ok(); }
+    auto               clone() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport;
+    void               add(FailureReport error) noexcept(! rstd::panic_::can_unwind);
+    void               merge(CleanupReport report) noexcept(! rstd::panic_::can_unwind);
 };
 struct CleanupFields {
     Vec<Error>    pending;
@@ -51,12 +51,13 @@ struct CleanupState {
     Option<Arc<CleanupState>>        parent;
     rstd::sync::Mutex<CleanupFields> fields { CleanupFields {} };
     explicit CleanupState(Option<Arc<CleanupState>> parent = {}): parent(rstd::move(parent)) {}
-    void note(u64 identity, FailureReport diagnostic) const;
-    void deliver(Error error) const;
+    void note(u64 identity, FailureReport diagnostic) const noexcept(! rstd::panic_::can_unwind);
+    void deliver(Error error) const
+        noexcept(! rstd::panic_::can_unwind && rstd::mtp::noex_move_v<Error>);
     void record(Error error) const;
-    auto report() const -> CleanupReport;
-    auto take() const -> Option<Vec<Error>>;
-    void forward() const;
+    auto report() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport;
+    auto take() const noexcept(! rstd::panic_::can_unwind) -> Option<Vec<Error>>;
+    void forward() const noexcept(! rstd::panic_::can_unwind && rstd::mtp::noex_move_v<Error>);
 };
 struct CloseOutcomeFields {
     Option<Result<empty>> result;
@@ -65,8 +66,8 @@ struct CloseOutcomeFields {
 struct CloseOutcome {
     rstd::sync::Mutex<CloseOutcomeFields> fields { CloseOutcomeFields {} };
     void                                  complete(Result<empty> result) const;
-    auto                                  report() const -> CleanupReport;
-    auto                                  take_result() const -> Option<Result<empty>>;
+    auto report() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport;
+    auto take_result() const -> Option<Result<empty>>;
 };
 export struct ResourceAmount {
     usize operations {}, tasks {}, resources {}, bytes {};
@@ -317,7 +318,9 @@ public:
     ResourceContext(Arc<ScopeState> scope, Option<Instant> deadline = {})
         : scope_(rstd::move(scope)), deadline_(deadline) {}
     auto clone() const -> ResourceContext { return ResourceContext(scope_.clone(), deadline_); }
-    auto cancellation() const -> Cancellation { return scope_->cancellation.clone(); }
+    auto cancellation() const noexcept(noexcept(scope_->cancellation.clone())) -> Cancellation {
+        return scope_->cancellation.clone();
+    }
     auto deadline() const -> Option<Instant> { return deadline_; }
     auto runtime() const -> rstd::async::RuntimeHandle { return scope_->runtime.clone(); }
     auto handle() const -> EngineHandle;
@@ -424,8 +427,10 @@ export class TransferControl {
     Arc<OperationState> state_;
 
 public:
-    explicit TransferControl(Arc<OperationState> state): state_(rstd::move(state)) {}
-    auto clone() const -> TransferControl { return TransferControl(state_.clone()); }
+    explicit TransferControl(Arc<OperationState> state) noexcept: state_(rstd::move(state)) {}
+    auto clone() const noexcept(noexcept(state_.clone())) -> TransferControl {
+        return TransferControl(state_.clone());
+    }
     void cancel() const { stop_operation(state_, StopReason::Canceled); }
     auto snapshot() const -> TransferSnapshot;
     auto wait() const -> coro<Arc<TransferReport>>;
@@ -451,14 +456,21 @@ export class TransferContext {
     Arc<OperationState> state_;
 
 public:
-    explicit TransferContext(Arc<OperationState> state): state_(rstd::move(state)) {}
-    auto clone() const -> TransferContext { return TransferContext(state_.clone()); }
+    explicit TransferContext(Arc<OperationState> state) noexcept: state_(rstd::move(state)) {}
+    auto clone() const noexcept(noexcept(state_.clone())) -> TransferContext {
+        return TransferContext(state_.clone());
+    }
     auto resources() const -> ResourceContext {
         return ResourceContext(state_->scope.clone(), state_->deadline);
     }
-    auto cancellation() const -> Cancellation { return state_->scope->cancellation.clone(); }
+    auto cancellation() const noexcept(noexcept(state_->scope->cancellation.clone()))
+        -> Cancellation {
+        return state_->scope->cancellation.clone();
+    }
     auto deadline() const -> Option<Instant> { return state_->deadline; }
-    auto control() const -> TransferControl { return TransferControl(state_.clone()); }
+    auto control() const noexcept(noexcept(state_.clone())) -> TransferControl {
+        return TransferControl(state_.clone());
+    }
     auto begin_attempt() const -> Result<AttemptPermit>;
     void progress(Option<u64> accepted, Option<u64> sent, Option<u64> received) const;
     auto delay(Duration duration) const -> coro<Result<empty>>;
@@ -720,25 +732,25 @@ struct OperationResource {
         co_return Ok(empty {});
     }
 };
+auto begin_operation(const OperationState& operation) -> Option<StopReason>;
+void begin_operation_release(const Arc<OperationState>& operation, ProtocolCompletion& logical);
+auto make_transfer_report(const OperationState&     operation,
+                          const ProtocolCompletion& logical,
+                          CleanupReport             cleanup) -> Arc<TransferReport>;
 template<class T>
 auto run_operation(Arc<OutputState<T>> state) -> coro<empty> {
-    auto operation = state->operation.clone();
-    {
-        auto f   = operation->fields.lock().unwrap();
-        f->phase = TransferPhase::Running;
-    }
-    auto               context = TransferContext(operation.clone());
+    const auto&        operation = state->operation;
     ProtocolCompletion logical { Err(Error::Canceled()), RemoteOutcome::Unknown };
-    if (context.cancellation().is_canceled() ||
-        (operation->deadline.is_some() && Instant::now() >= *operation->deadline)) {
-        auto reason = context.cancellation().reason().unwrap_or(StopReason::Deadline);
+    if (auto stopped = begin_operation(*operation)) {
+        auto reason = *stopped;
         stop_operation(operation, reason);
         state->driver->request_stop(reason);
         logical = { Err(stop_error(reason)), RemoteOutcome::NotDispatched };
     } else {
         auto driver =
-            state->driver->run(context.clone(), OutputSender<T>(state.clone())).into_future();
-        auto canceled = context.cancellation().stopped().into_future();
+            state->driver->run(TransferContext(operation.clone()), OutputSender<T>(state.clone()))
+                .into_future();
+        auto canceled = operation->scope->cancellation.stopped().into_future();
         if (operation->deadline.is_some()) {
             auto stop = rstd::async::select(rstd::move(canceled),
                                             rstd::async::sleep(remaining(*operation->deadline)));
@@ -767,38 +779,11 @@ auto run_operation(Arc<OutputState<T>> state) -> coro<empty> {
             }
         }
     }
-    if (logical.result.is_err() && logical.result.as_ref().unwrap_err().is_Timeout() &&
-        operation->deadline.is_some() && Instant::now() >= *operation->deadline)
-        stop_operation(operation, StopReason::Deadline);
-    {
-        auto f   = operation->fields.lock().unwrap();
-        f->phase = TransferPhase::LogicallyFinished;
-    }
-    {
-        auto f = state->fields.lock().unwrap();
-        if (! f->published && logical.result.is_ok())
-            logical.result = Err(
-                Error::Contract(String::make("driver completed without publishing output"_str)));
-    }
-    seal_scope(operation->scope, false);
-    {
-        auto f   = operation->fields.lock().unwrap();
-        f->phase = TransferPhase::Releasing;
-    }
+    begin_operation_release(operation, logical);
     auto released = co_await state->driver->release({});
     if (released.is_err()) operation->scope->cleanup->record(rstd::move(released).unwrap_err());
-    auto cleanup  = co_await drain_scope(operation->scope.clone());
-    auto progress = [&] {
-        auto f            = operation->fields.lock().unwrap();
-        auto progress     = f->progress;
-        auto attempts     = operation->attempts->fields.lock().unwrap();
-        progress.attempts = attempts->used;
-        return progress;
-    }();
-    auto report = Arc<TransferReport>::make(ProtocolReport::capture(logical),
-                                            operation->scope->cancellation.reason(),
-                                            progress,
-                                            rstd::move(cleanup));
+    auto cleanup = co_await drain_scope(operation->scope.clone());
+    auto report  = make_transfer_report(*operation, logical, rstd::move(cleanup));
     {
         auto f      = operation->fields.lock().unwrap();
         auto output = state->fields.lock().unwrap();
@@ -840,8 +825,10 @@ export class EngineHandle {
     rstd::sync::Weak<ScopeState> scope_;
 
 public:
-    explicit EngineHandle(rstd::sync::Weak<ScopeState> scope): scope_(rstd::move(scope)) {}
-    auto clone() const -> EngineHandle { return EngineHandle(scope_.clone()); }
+    explicit EngineHandle(rstd::sync::Weak<ScopeState> scope) noexcept: scope_(rstd::move(scope)) {}
+    auto clone() const noexcept(noexcept(scope_.clone())) -> EngineHandle {
+        return EngineHandle(scope_.clone());
+    }
     auto scope(ScopeOptions = {}) const -> Result<TransferScope>;
     auto resources() const -> Result<ResourceContext> {
         auto scope = scope_.upgrade();

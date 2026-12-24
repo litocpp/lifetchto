@@ -19,9 +19,9 @@ public:
     UploadBody(UploadBody&&) noexcept                    = default;
     UploadBody(const UploadBody&)                        = delete;
     auto operator=(UploadBody&&) noexcept -> UploadBody& = default;
-    auto length() const -> Option<u64> { return content_.length(); }
-    auto trailers() const -> const Option<lihttpto::Headers>& { return trailers_; }
-    auto take_trailers() -> Option<lihttpto::Headers> { return trailers_.take(); }
+    auto length() const noexcept -> Option<u64> { return content_.length(); }
+    auto trailers() const noexcept -> const Option<lihttpto::Headers>& { return trailers_; }
+    auto take_trailers() noexcept -> Option<lihttpto::Headers> { return trailers_.take(); }
     auto next(usize window) -> coro<Result<Option<Bytes>>> { return content_.next(window); }
     void cancel() const { content_.cancel(); }
     auto close() const -> coro<Result<rstd::empty>> { return content_.close(); }
@@ -55,9 +55,13 @@ public:
         return UploadPlan(lifetchto::UploadPlan::repeatable(metadata, rstd::move(factory)),
                           rstd::move(trailers));
     }
-    auto metadata() const -> UploadMetadata { return { content_.length(), trailers_.clone() }; }
-    auto length() const -> Option<u64> { return content_.length(); }
-    auto replayable() const -> bool { return content_.replayable(); }
+    auto metadata() const noexcept(noexcept(trailers_.clone())) -> UploadMetadata {
+        return { content_.length(), trailers_.clone() };
+    }
+    auto length() const noexcept -> Option<u64> { return content_.length(); }
+    auto replayable() const noexcept(noexcept(content_.replayable())) -> bool {
+        return content_.replayable();
+    }
     auto open(TransferContext context) const -> coro<Result<UploadBody>>;
     void request_close() const { content_.request_close(); }
     auto close() const -> coro<Result<rstd::empty>> { return content_.close(); }
@@ -76,7 +80,7 @@ class ExchangeRequest {
 public:
     explicit ExchangeRequest(lihttpto::RequestMessage<UploadBody> message)
         : message_(rstd::move(message)) {}
-    auto parts() const -> const lihttpto::RequestParts& { return message_.parts; }
-    auto body() -> UploadBody& { return message_.body; }
+    auto parts() const noexcept -> const lihttpto::RequestParts& { return message_.parts; }
+    auto body() noexcept -> UploadBody& { return message_.body; }
 };
 } // namespace lifetchto::http

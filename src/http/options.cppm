@@ -107,7 +107,9 @@ public:
         return Ok(TlsProfile(rstd::move(context).unwrap(), version));
     }
     auto version_policy() const -> VersionPolicy { return version_; }
-    auto context() const -> licrypto::tls::Context { return context_.clone(); }
+    auto context() const noexcept(noexcept(context_.clone())) -> licrypto::tls::Context {
+        return context_.clone();
+    }
 };
 #endif
 struct TransportOptions {

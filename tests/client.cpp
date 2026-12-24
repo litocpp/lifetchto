@@ -11,6 +11,24 @@ using rstd::net::TcpListener;
 using rstd::net::SocketAddr;
 using rstd::time::Duration;
 
+static_assert(noexcept(rstd::mtp::declval<const lifetchto::http::AttemptReport&>().clone()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(! noexcept(rstd::mtp::declval<const lifetchto::http::CacheEntry&>().metadata()));
+static_assert(noexcept(rstd::mtp::declval<const lifetchto::http::Route&>().unix_path()));
+static_assert(! noexcept(rstd::mtp::declval<const lifetchto::http::ResponseBody&>().cancel()));
+
+static_assert(noexcept(rstd::mtp::declval<const lifetchto::http::CacheScope&>().matches(
+    rstd::mtp::declval<const lifetchto::http::CacheScope&>())));
+static_assert(
+    noexcept(rstd::mtp::declval<const lifetchto::http::BodyTrafficObserver&>().snapshot()) ==
+    ! rstd::panic_::can_unwind);
+TEST(Client, ClonedCacheScopePreservesBackendIdentity) {
+    lifetchto::http::CacheScope scope;
+    auto                        copy = scope.clone();
+    EXPECT_TRUE(copy.matches(scope));
+    EXPECT_FALSE(copy.matches(lifetchto::http::CacheScope {}));
+}
+
 auto peer(TcpListener listener, usize requests) -> coro<empty> {
     auto accepted = co_await listener.accept();
     auto stream   = rstd::move(rstd::get<0>(accepted.unwrap()));

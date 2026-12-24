@@ -28,22 +28,26 @@ struct BodyState {
     Event                            changed;
     Option<BodyTrafficObserver>      body_progress;
     rstd::sync::Mutex<Option<Event>> connection_changed { None<Event>() };
-    void                             record_cleanup(Result<empty> result) const;
-    void                             notify() const;
+    void record_cleanup(Result<empty> result) const noexcept(! rstd::panic_::can_unwind);
+    void notify() const;
     explicit BodyState(Option<Instant> deadline, Option<BodyTrafficObserver> traffic = {})
         : fields(BodyFields { .deadline = deadline }), body_progress(rstd::move(traffic)) {
         if (body_progress.is_some()) body_progress->initialize();
     }
     void set_connect_stage(ConnectStage stage) const;
-    auto connect_stage() const -> ConnectStage { return fields.lock().unwrap()->connect_stage; }
-    auto deadline() const -> Option<Instant> { return fields.lock().unwrap()->deadline; }
-    void set_deadline(Option<Instant> deadline) const {
+    auto connect_stage() const noexcept(noexcept(fields.lock().unwrap())) -> ConnectStage {
+        return fields.lock().unwrap()->connect_stage;
+    }
+    auto deadline() const noexcept(noexcept(fields.lock().unwrap())) -> Option<Instant> {
+        return fields.lock().unwrap()->deadline;
+    }
+    void set_deadline(Option<Instant> deadline) const noexcept(noexcept(fields.lock().unwrap())) {
         fields.lock().unwrap()->deadline = deadline;
     }
-    void sent_body(usize count) const {
+    void sent_body(usize count) const noexcept(! rstd::panic_::can_unwind) {
         if (body_progress.is_some()) body_progress->sent(count);
     }
-    void received_body(usize count) const {
+    void received_body(usize count) const noexcept(! rstd::panic_::can_unwind) {
         if (body_progress.is_some()) body_progress->received(count);
     }
     void fail(Error e) const;

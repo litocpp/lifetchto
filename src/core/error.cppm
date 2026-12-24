@@ -14,7 +14,9 @@ using rstd::time::Instant;
 struct FailureReport {
     String message;
     String debug;
-    auto   clone() const -> FailureReport { return { message.clone(), debug.clone() }; }
+    auto   clone() const noexcept(! rstd::panic_::can_unwind) -> FailureReport {
+        return { message.clone(), debug.clone() };
+    }
 };
 class Error {
     RSTD_ENUM(Error,

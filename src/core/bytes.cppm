@@ -65,7 +65,7 @@ public:
     static auto source(Arc<rstd::dyn<ByteSource>> source, Option<u64> length = {}) -> UploadBody;
     template<class S>
     static auto from_source(S source, Option<u64> length = {}) -> UploadBody;
-    auto        length() const -> Option<u64> { return length_; }
+    auto        length() const noexcept -> Option<u64> { return length_; }
     auto        next(usize maximum = usize(65536)) -> coro<Result<Option<Bytes>>>;
     void        cancel() const;
     void        request_close() const { cancel(); }
@@ -106,9 +106,9 @@ public:
     static auto once(UploadBody body) -> UploadPlan;
     static auto repeatable(UploadMetadata metadata, Arc<rstd::dyn<UploadFactory>> factory)
         -> UploadPlan;
-    auto metadata() const -> UploadMetadata;
-    auto length() const -> Option<u64>;
-    auto replayable() const -> bool;
+    auto metadata() const noexcept -> UploadMetadata;
+    auto length() const noexcept -> Option<u64>;
+    auto replayable() const noexcept(! rstd::panic_::can_unwind) -> bool;
     auto open(TransferContext context) const -> coro<Result<UploadBody>>;
     void request_close() const;
     auto close() const -> coro<Result<rstd::empty>>;

@@ -29,12 +29,14 @@ void Cancellation::cancel(StopReason reason) const {
     state_->changed.notify();
 }
 
-auto Cancellation::reason() const -> Option<StopReason> {
+auto Cancellation::reason() const noexcept(noexcept(state_->fields.lock().unwrap()))
+    -> Option<StopReason> {
     auto f = state_->fields.lock().unwrap();
     return f->reason;
 }
 
-void CleanupState::note(u64 identity, FailureReport diagnostic) const {
+void CleanupState::note(u64 identity, FailureReport diagnostic) const
+    noexcept(! rstd::panic_::can_unwind) {
     {
         auto f = fields.lock().unwrap();
         for (auto seen : f->seen)
@@ -45,7 +47,8 @@ void CleanupState::note(u64 identity, FailureReport diagnostic) const {
     if (parent) (*parent)->note(identity, rstd::move(diagnostic));
 }
 
-void CleanupState::deliver(Error error) const {
+void CleanupState::deliver(Error error) const
+    noexcept(! rstd::panic_::can_unwind && rstd::mtp::noex_move_v<Error>) {
     {
         auto f = fields.lock().unwrap();
         if (! f->forwarded) {
@@ -69,17 +72,18 @@ void CleanupState::record(Error error) const {
     deliver(rstd::move(error));
 }
 
-auto CleanupState::report() const -> CleanupReport {
+auto CleanupState::report() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport {
     return fields.lock().unwrap()->report.clone();
 }
 
-auto CleanupState::take() const -> Option<Vec<Error>> {
+auto CleanupState::take() const noexcept(! rstd::panic_::can_unwind) -> Option<Vec<Error>> {
     auto f = fields.lock().unwrap();
     if (f->forwarded) return None();
     return Some(rstd::exchange(f->pending, Vec<Error> {}));
 }
 
-void CleanupState::forward() const {
+void CleanupState::forward() const
+    noexcept(! rstd::panic_::can_unwind && rstd::mtp::noex_move_v<Error>) {
     Vec<Error> pending;
     {
         auto f = fields.lock().unwrap();
@@ -133,11 +137,11 @@ auto Engine::make(rstd::async::RuntimeHandle runtime, EngineOptions options) -> 
         Arc<ScopeState>::make(rstd::move(runtime), Arc<BudgetState>::make(options)))));
 }
 
-auto stop_error(StopReason reason) -> Error {
+auto stop_error(StopReason reason) noexcept(! rstd::panic_::can_unwind) -> Error {
     return reason == StopReason::Deadline ? Error::Timeout() : Error::Canceled();
 }
 
-auto remaining(Instant deadline) -> Duration {
+auto remaining(Instant deadline) noexcept(! rstd::panic_::can_unwind) -> Duration {
     auto now = Instant::now();
     return deadline > now ? deadline - now : Duration {};
 }
@@ -345,6 +349,48 @@ void stop_operation(const Arc<OperationState>& state, StopReason reason) {
     state->changed.notify();
 }
 
+auto begin_operation(const OperationState& operation) -> Option<StopReason> {
+    operation.fields.lock().unwrap()->phase = TransferPhase::Running;
+    const auto& cancellation                = operation.scope->cancellation;
+    if (auto reason = cancellation.reason()) return reason;
+    if (operation.deadline && Instant::now() >= *operation.deadline)
+        return Some(cancellation.reason().unwrap_or(StopReason::Deadline));
+    return None();
+}
+
+void begin_operation_release(const Arc<OperationState>& operation, ProtocolCompletion& logical) {
+    if (logical.result.is_err() && logical.result.as_ref().unwrap_err().is_Timeout() &&
+        operation->deadline.is_some() && Instant::now() >= *operation->deadline)
+        stop_operation(operation, StopReason::Deadline);
+    bool published;
+    {
+        auto fields   = operation->fields.lock().unwrap();
+        fields->phase = TransferPhase::LogicallyFinished;
+        published     = fields->output_ready;
+    }
+    if (! published && logical.result.is_ok())
+        logical.result =
+            Err(Error::Contract(String::make("driver completed without publishing output"_str)));
+    seal_scope(operation->scope, false);
+    operation->fields.lock().unwrap()->phase = TransferPhase::Releasing;
+}
+
+auto make_transfer_report(const OperationState&     operation,
+                          const ProtocolCompletion& logical,
+                          CleanupReport             cleanup) -> Arc<TransferReport> {
+    auto progress = [&] {
+        auto f            = operation.fields.lock().unwrap();
+        auto progress     = f->progress;
+        auto attempts     = operation.attempts->fields.lock().unwrap();
+        progress.attempts = attempts->used;
+        return progress;
+    }();
+    return Arc<TransferReport>::make(ProtocolReport::capture(logical),
+                                     operation.scope->cancellation.reason(),
+                                     progress,
+                                     rstd::move(cleanup));
+}
+
 auto wait_transfer(Arc<OperationState> state) -> coro<Arc<TransferReport>> {
     auto record = [&]() -> Option<Arc<ResourceRecord>> {
         auto fields = state->fields.lock().unwrap();
@@ -432,19 +478,20 @@ auto EngineHandle::scope(ScopeOptions) const -> Result<TransferScope> {
     return Ok(TransferScope(rstd::move(scope)));
 }
 
-auto CleanupReport::clone() const -> CleanupReport {
+auto CleanupReport::clone() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport {
     CleanupReport report;
     report.total_errors = total_errors;
+    report.errors.reserve(errors.len());
     for (const auto& error : errors) report.errors.push(error.clone());
     return report;
 }
 
-void CleanupReport::add(FailureReport error) {
+void CleanupReport::add(FailureReport error) noexcept(! rstd::panic_::can_unwind) {
     ++total_errors;
     if (errors.len() < usize(16)) errors.push(rstd::move(error));
 }
 
-void CleanupReport::merge(CleanupReport report) {
+void CleanupReport::merge(CleanupReport report) noexcept(! rstd::panic_::can_unwind) {
     total_errors += report.total_errors;
     for (auto& error : report.errors)
         if (errors.len() < usize(16)) errors.push(rstd::move(error));
@@ -459,7 +506,7 @@ void CloseOutcome::complete(Result<empty> result) const {
     f->result = Some(rstd::move(result));
 }
 
-auto CloseOutcome::report() const -> CleanupReport {
+auto CloseOutcome::report() const noexcept(! rstd::panic_::can_unwind) -> CleanupReport {
     return fields.lock().unwrap()->report.clone();
 }
 

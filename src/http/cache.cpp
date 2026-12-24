@@ -213,7 +213,7 @@ struct MemoryReader {
 };
 struct MemorySnapshot {
     Arc<MemoryBlob> blob;
-    auto            metadata() const -> const CacheMetadata& { return blob->metadata; }
+    auto            metadata() const noexcept -> const CacheMetadata& { return blob->metadata; }
     auto            open(TransferContext) const -> coro<Result<ResponseBody>>;
 };
 struct MemoryTransaction {
@@ -308,7 +308,7 @@ struct Impl<lifetchto::http::ResponseSource, lifetchto::http::MemoryReader>
 template<>
 struct Impl<lifetchto::http::CacheSnapshot, lifetchto::http::MemorySnapshot>
     : ImplBase<lifetchto::http::MemorySnapshot> {
-    auto metadata() const -> const lifetchto::http::CacheMetadata& {
+    auto metadata() const noexcept -> const lifetchto::http::CacheMetadata& {
         return this->self().metadata();
     }
     auto open(lifetchto::TransferContext context) const {

@@ -6,7 +6,7 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 export namespace lifetchto::http
 {
-auto cache_now() -> i64 {
+auto cache_now() noexcept -> i64 {
     return rstd::time::SystemTime::now().as_unix_time().seconds;
 }
 struct CacheKey {
@@ -15,14 +15,14 @@ struct CacheKey {
     String         partition;
     CacheScope     scope;
     Option<String> persistent_scope;
-    auto           clone() const -> CacheKey {
+    auto           clone() const noexcept(! rstd::panic_::can_unwind) -> CacheKey {
         return { target.clone(),
                  method.clone(),
                  partition.clone(),
                  scope.clone(),
                  persistent_scope.clone() };
     }
-    auto matches(const CacheKey& other) const -> bool {
+    auto matches(const CacheKey& other) const noexcept(! rstd::panic_::can_unwind) -> bool {
         return target == other.target && method == other.method && partition == other.partition &&
                scope.matches(other.scope);
     }
@@ -73,10 +73,12 @@ class CacheEntry {
 public:
     CacheEntry(u64                           id,
                Arc<rstd::dyn<CacheSnapshot>> snapshot,
-               Option<Arc<Invalidator>>      invalidator = {})
+               Option<Arc<Invalidator>>      invalidator = {}) noexcept
         : id_(id), snapshot_(rstd::move(snapshot)), invalidator_(rstd::move(invalidator)) {}
-    auto clone() const -> CacheEntry { return { id_, snapshot_.clone(), invalidator_.clone() }; }
-    auto id() const -> u64 { return id_; }
+    auto clone() const noexcept(! rstd::panic_::can_unwind) -> CacheEntry {
+        return { id_, snapshot_.clone(), invalidator_.clone() };
+    }
+    auto id() const noexcept -> u64 { return id_; }
     auto metadata() const -> const CacheMetadata& { return snapshot_->metadata(); }
     auto open(TransferContext context) const -> coro<Result<ResponseBody>>;
     // Does not invalidate a replacement for this snapshot.
@@ -175,15 +177,17 @@ class StoreBinding {
               (Owned, (Arc<rstd::dyn<CacheStore>> value;)),
               (Shared, (Arc<rstd::dyn<CacheStore>> value;)))
 public:
-    auto store() const -> Arc<rstd::dyn<CacheStore>> {
+    auto store() const noexcept(! rstd::panic_::can_unwind) -> Arc<rstd::dyn<CacheStore>> {
         return is_Owned() ? as_Owned().value.clone() : as_Shared().value.clone();
     }
-    auto clone() const -> StoreBinding { return is_Owned() ? Owned(store()) : Shared(store()); }
+    auto clone() const noexcept(! rstd::panic_::can_unwind) -> StoreBinding {
+        return is_Owned() ? Owned(store()) : Shared(store());
+    }
 };
 class CacheBinding {
     RSTD_ENUM(CacheBinding, (Store, (StoreBinding value;)), (Backend))
 public:
-    auto clone() const -> CacheBinding {
+    auto clone() const noexcept(! rstd::panic_::can_unwind) -> CacheBinding {
         return is_Store() ? Store(as_Store().value.clone()) : Backend();
     }
 };

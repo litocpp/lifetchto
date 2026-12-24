@@ -45,12 +45,11 @@ public:
 export class Event {
     Arc<EventState> state_ { Arc<EventState>::make() };
 
+    explicit Event(Arc<EventState> state) noexcept: state_(rstd::move(state)) {}
+
 public:
-    auto clone() const -> Event {
-        Event e;
-        e.state_ = state_.clone();
-        return e;
-    }
+    Event() = default;
+    auto clone() const noexcept(noexcept(state_.clone())) -> Event { return Event(state_.clone()); }
     auto listen() const -> EventWait {
         auto f = state_->fields.lock().unwrap();
         return EventWait(state_.clone(), f->version);

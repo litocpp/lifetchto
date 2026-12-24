@@ -154,8 +154,8 @@ struct DiskReader {
 
 struct DiskSnapshot {
     Arc<DiskSnapshotData> value;
-    auto                  metadata() const -> const CacheMetadata& { return value->metadata; }
-    auto                  open(TransferContext context) const -> coro<Result<ResponseBody>>;
+    auto metadata() const noexcept -> const CacheMetadata& { return value->metadata; }
+    auto open(TransferContext context) const -> coro<Result<ResponseBody>>;
 };
 
 struct DiskWriteState {
@@ -214,7 +214,7 @@ struct Impl<lifetchto::http::ResponseSource, lifetchto::http::DiskReader>
 template<>
 struct Impl<lifetchto::http::CacheSnapshot, lifetchto::http::DiskSnapshot>
     : ImplBase<lifetchto::http::DiskSnapshot> {
-    auto metadata() const -> const lifetchto::http::CacheMetadata& {
+    auto metadata() const noexcept -> const lifetchto::http::CacheMetadata& {
         return this->self().metadata();
     }
     auto open(lifetchto::TransferContext context) const {

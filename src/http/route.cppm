@@ -93,18 +93,24 @@ public:
             return Err(Error::InvalidOptions("invalid custom route origin"_Str));
         return Ok(Route(origin->serialize(), {}, {}, generation, {}, Some(rstd::move(connector))));
     }
-    auto origin() const -> ref<str> { return origin_.as_str(); }
-    auto addresses() const -> slice<rstd::net::SocketAddr> { return addresses_.as_slice(); }
-    auto unix_path() const -> const Option<rstd::bytes::Bytes>& { return unix_; }
-    auto generation() const -> u64 { return generation_; }
-    auto connector() const -> const Option<Arc<rstd::dyn<TcpConnector>>>& { return connector_; }
-    auto endpoint_connector() const -> const Option<Arc<rstd::dyn<EndpointConnector>>>& {
+    auto origin() const noexcept -> ref<str> { return origin_.as_str(); }
+    auto addresses() const noexcept -> slice<rstd::net::SocketAddr> {
+        return addresses_.as_slice();
+    }
+    auto unix_path() const noexcept -> const Option<rstd::bytes::Bytes>& { return unix_; }
+    auto generation() const noexcept -> u64 { return generation_; }
+    auto connector() const noexcept -> const Option<Arc<rstd::dyn<TcpConnector>>>& {
+        return connector_;
+    }
+    auto endpoint_connector() const noexcept -> const Option<Arc<rstd::dyn<EndpointConnector>>>& {
         return endpoint_connector_;
     }
 };
 struct RouteChoice {
     Option<Arc<Route>> route;
-    auto               clone() const -> RouteChoice { return { route.clone() }; }
+    auto               clone() const noexcept(! rstd::panic_::can_unwind) -> RouteChoice {
+        return { route.clone() };
+    }
 };
 struct Resolver {
     template<class Self, class = void>

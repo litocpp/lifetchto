@@ -158,15 +158,15 @@ auto UploadPlan::repeatable(UploadMetadata metadata, Arc<rstd::dyn<UploadFactory
     return plan;
 }
 
-auto UploadPlan::metadata() const -> UploadMetadata {
+auto UploadPlan::metadata() const noexcept -> UploadMetadata {
     return state_->metadata;
 }
 
-auto UploadPlan::length() const -> Option<u64> {
+auto UploadPlan::length() const noexcept -> Option<u64> {
     return state_->metadata.length;
 }
 
-auto UploadPlan::replayable() const -> bool {
+auto UploadPlan::replayable() const noexcept(! rstd::panic_::can_unwind) -> bool {
     auto f = state_->fields.lock().unwrap();
     return ! f->single_use || ! f->opened;
 }

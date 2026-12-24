@@ -7,15 +7,38 @@ using lf::coro;
 using lf::Arc;
 using lf::Duration;
 
+static_assert(noexcept(rstd::mtp::declval<const lf::UploadPlan&>().replayable()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(noexcept(rstd::mtp::declval<const lf::Cancellation&>().is_canceled()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(! noexcept(rstd::mtp::declval<const lf::Cancellation&>().cancel()));
+
+static_assert(noexcept(rstd::mtp::declval<const lf::CleanupReport&>().clone()) ==
+              ! rstd::panic_::can_unwind);
+static_assert(! noexcept(rstd::mtp::declval<const lf::Event&>().notify()));
+
+TEST(TransferCore, EventCloneSharesNotificationsInBothDirections) {
+    lf::Event event;
+    auto      clone = event.clone();
+    auto      cx    = rstd::task::Context { rstd::task::Waker::noop() };
+    auto      first = event.listen();
+    ASSERT_TRUE(rstd::future::poll(first, cx).is_pending());
+    clone.notify();
+    EXPECT_TRUE(rstd::future::poll(first, cx).is_ready());
+    auto second = clone.listen();
+    event.notify();
+    EXPECT_TRUE(rstd::future::poll(second, cx).is_ready());
+}
+
+using DropCount = Arc<rstd::sync::Mutex<int>>;
 struct OwnedConnectCause {
-    int* drops;
-    int  value;
-    OwnedConnectCause(int& drops, int value): drops(&drops), value(value) {}
-    OwnedConnectCause(const OwnedConnectCause&) = delete;
-    OwnedConnectCause(OwnedConnectCause&& other) noexcept
-        : drops(rstd::exchange(other.drops, nullptr)), value(other.value) {}
+    DropCount drops;
+    int       value;
+    OwnedConnectCause(const DropCount& drops, int value): drops(drops.clone()), value(value) {}
+    OwnedConnectCause(const OwnedConnectCause&)     = delete;
+    OwnedConnectCause(OwnedConnectCause&&) noexcept = default;
     ~OwnedConnectCause() {
-        if (drops) ++*drops;
+        if (drops) ++*drops->lock().unwrap();
     }
 };
 
@@ -181,7 +204,7 @@ TEST(FailureReport, PreservesEmptyFields) {
 }
 
 TEST(TransferError, ConnectMoveKeepsOwnedIoPayloadAlive) {
-    int drops {};
+    auto drops = DropCount::make(0);
     {
         auto copy = [&] {
             auto original = lf::Error::Connect(rstd::io::Error::with_source(
@@ -189,7 +212,7 @@ TEST(TransferError, ConnectMoveKeepsOwnedIoPayloadAlive) {
                 Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(drops, 41))));
             return original;
         }();
-        EXPECT_EQ(drops, 0);
+        EXPECT_EQ(*drops->lock().unwrap(), 0);
         auto source = rstd::dyn<rstd::error::Error>::from_ref(copy)->source().unwrap();
         auto io     = rstd::error::downcast_ref<rstd::io::Error>(source);
         ASSERT_TRUE(io.is_some());
@@ -201,10 +224,10 @@ TEST(TransferError, ConnectMoveKeepsOwnedIoPayloadAlive) {
         EXPECT_EQ(rstd::format("{}", copy), "connect cause 41"_str);
         auto retained = rstd::move(copy);
         copy          = lf::Error::Closed();
-        EXPECT_EQ(drops, 0);
+        EXPECT_EQ(*drops->lock().unwrap(), 0);
         EXPECT_EQ(rstd::format("{}", retained), "connect cause 41"_str);
     }
-    EXPECT_EQ(drops, 1);
+    EXPECT_EQ(*drops->lock().unwrap(), 1);
 }
 
 TEST(TransferError, ConnectMoveKeepsNativeCode) {
@@ -221,15 +244,15 @@ TEST(TransferError, ConnectMoveKeepsNativeCode) {
 }
 
 struct DiagnosticFailure {
-    int* drops;
-    bool publish;
-    auto run(lf::TransferContext, lf::OutputSender<empty> output) const
+    DropCount drops;
+    bool      publish;
+    auto      run(lf::TransferContext, lf::OutputSender<empty> output) const
         -> coro<lf::ProtocolCompletion> {
         if (publish) output.publish(empty {}).unwrap();
         co_return lf::ProtocolCompletion {
             Err(lf::Error::Connect(rstd::io::Error::with_source(
                 rstd::io::ErrorKind { rstd::io::ErrorKind::TimedOut },
-                Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(*drops, 73))))),
+                Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(drops, 73))))),
             lf::RemoteOutcome::Unknown
         };
     }
@@ -240,19 +263,19 @@ struct DiagnosticFailure {
 };
 
 struct OwnedCloseFailure {
-    int* drops;
-    int* releases;
+    DropCount drops;
+    int&      releases;
     auto run(lf::TransferContext, lf::OutputSender<empty>) const -> coro<lf::ProtocolCompletion> {
         co_return lf::ProtocolCompletion { Err(lf::Error::Closed()),
                                            lf::RemoteOutcome::NotDispatched };
     }
     void request_stop(lf::StopReason) const {}
     auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> {
-        ++*releases;
+        ++releases;
         co_await rstd::async::sleep(Duration::from_millis(u64(10)));
         co_return Err(lf::Error::Connect(rstd::io::Error::with_source(
             rstd::io::ErrorKind { rstd::io::ErrorKind::BrokenPipe },
-            Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(*drops, 52)))));
+            Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(drops, 52)))));
     }
 };
 namespace rstd
@@ -265,7 +288,7 @@ struct Impl<lf::ManagedResource, OwnedCloseFailure> : ImplBase<OwnedCloseFailure
 } // namespace rstd
 
 template<class Owner>
-auto verify_owned_close(Owner& owner, int& drops, int& releases, bool explicit_take)
+auto verify_owned_close(Owner& owner, const DropCount& drops, int& releases, bool explicit_take)
     -> coro<empty> {
     EXPECT_TRUE(owner.take_close_result().is_none());
     auto interrupted = co_await rstd::async::select(
@@ -297,9 +320,9 @@ auto verify_owned_close(Owner& owner, int& drops, int& releases, bool explicit_t
     auto payload =
         rstd::error::downcast_ref<OwnedConnectCause>(native->get_ref().unwrap()).unwrap();
     EXPECT_EQ(payload->value, 52);
-    EXPECT_EQ(drops, 0);
+    EXPECT_EQ(*drops->lock().unwrap(), 0);
     result = None();
-    EXPECT_EQ(drops, 1);
+    EXPECT_EQ(*drops->lock().unwrap(), 1);
     EXPECT_TRUE((co_await owner.wait_closed()).is_err());
     EXPECT_EQ(report.errors[usize()].debug.as_str(), "connect cause 52"_str);
     EXPECT_TRUE((co_await owner.close()).unwrap_err().is_Contract());
@@ -309,38 +332,40 @@ auto verify_owned_close(Owner& owner, int& drops, int& releases, bool explicit_t
 
 TEST(TransferCore, PreparedCloseObserversDoNotConsumeOwnedFailure) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
-    auto owner = lf::PreparedOperation<empty>::make(OwnedCloseFailure { &drops, &releases });
+    auto drops   = DropCount::make(0);
+    int  releases {};
+    auto owner = lf::PreparedOperation<empty>::make(OwnedCloseFailure { drops.clone(), releases });
     runtime.block_on(verify_owned_close(owner, drops, releases, true));
 }
 
 TEST(TransferCore, UnregisteredCloseObserversDoNotConsumeOwnedFailure) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto owner = lf::ResourceRegistration<empty>(
         empty {},
-        Arc<rstd::dyn<lf::ManagedResource>>::make(OwnedCloseFailure { &drops, &releases }));
+        Arc<rstd::dyn<lf::ManagedResource>>::make(OwnedCloseFailure { drops.clone(), releases }));
     runtime.block_on(verify_owned_close(owner, drops, releases, false));
 }
 
 struct FailingTask {
-    int* drops;
-    auto run(lf::Cancellation) const -> coro<lf::Result<empty>> {
+    DropCount drops;
+    auto      run(lf::Cancellation) const -> coro<lf::Result<empty>> {
         co_await rstd::async::sleep(Duration::from_millis(u64(10)));
         co_return Err(lf::Error::Connect(rstd::io::Error::with_source(
             rstd::io::ErrorKind { rstd::io::ErrorKind::BrokenPipe },
-            Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(*drops, 63)))));
+            Box<rstd::dyn<rstd::error::Error>>::make(OwnedConnectCause(drops, 63)))));
     }
 };
 
 TEST(TransferCore, TaskObserversRetainDiagnosticsWithoutRetainingFailure) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {};
-    auto run = [&]() -> coro<empty> {
+    auto drops   = DropCount::make(0);
+    auto run     = [&]() -> coro<empty> {
         Option<lf::TaskControl> observer;
         {
             auto engine      = lf::Engine::make(runtime.handle()).unwrap();
-            auto task        = engine.resources().spawn(FailingTask { &drops }).unwrap();
+            auto task        = engine.resources().spawn(FailingTask { drops.clone() }).unwrap();
             observer         = Some(task.clone());
             auto interrupted = co_await rstd::async::select(
                 task.wait().into_future(), rstd::async::sleep(Duration::from_millis(u64(1))));
@@ -359,13 +384,13 @@ TEST(TransferCore, TaskObserversRetainDiagnosticsWithoutRetainingFailure) {
             auto native  = rstd::error::downcast_ref<rstd::io::Error>(source.unwrap()).unwrap();
             auto payload = rstd::error::downcast_ref<OwnedConnectCause>(native->get_ref().unwrap());
             EXPECT_EQ(payload.unwrap()->value, 63);
-            EXPECT_EQ(drops, 0);
+            EXPECT_EQ(*drops->lock().unwrap(), 0);
             errors.clear();
-            EXPECT_EQ(drops, 1);
+            EXPECT_EQ(*drops->lock().unwrap(), 1);
             EXPECT_TRUE(engine.take_close_errors().is_empty());
             EXPECT_EQ((co_await engine.close()).total_errors, usize(1));
         }
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_TRUE(observer->is_finished());
         observer->cancel();
         auto retained = co_await observer->wait();
@@ -374,18 +399,19 @@ TEST(TransferCore, TaskObserversRetainDiagnosticsWithoutRetainingFailure) {
         co_return empty {};
     };
     runtime.block_on(run());
-    EXPECT_EQ(drops, 1);
+    EXPECT_EQ(*drops->lock().unwrap(), 1);
 }
 
 TEST(TransferCore, ScopeCloseDoesNotConsumeLeaseFailure) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto run = [&]() -> coro<empty> {
         auto engine = lf::Engine::make(runtime.handle()).unwrap();
         auto lease  = engine.resources()
                           .attach(empty {},
                                   Arc<rstd::dyn<lf::ManagedResource>>::make(
-                                      OwnedCloseFailure { &drops, &releases }))
+                                      OwnedCloseFailure { drops.clone(), releases }))
                           .unwrap();
         EXPECT_TRUE(lease.take_release_result().is_none());
         auto report = co_await engine.close();
@@ -398,7 +424,7 @@ TEST(TransferCore, ScopeCloseDoesNotConsumeLeaseFailure) {
         EXPECT_TRUE(lease.take_release_result().is_none());
         EXPECT_EQ(rstd::format("{}", result->as_ref().unwrap_err()), "connect cause 52"_str);
         result = None();
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_TRUE((co_await lease.release()).unwrap_err().is_Contract());
         EXPECT_EQ((co_await engine.close()).total_errors, usize(1));
         EXPECT_TRUE(engine.take_close_errors().is_empty());
@@ -410,7 +436,8 @@ TEST(TransferCore, ScopeCloseDoesNotConsumeLeaseFailure) {
 
 TEST(TransferCore, LeaseFailureCanTransferAfterScopeAndParentClose) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto run = [&]() -> coro<empty> {
         auto                             engine = lf::Engine::make(runtime.handle()).unwrap();
         Option<lf::ResourceLease<empty>> lease;
@@ -419,13 +446,13 @@ TEST(TransferCore, LeaseFailureCanTransferAfterScopeAndParentClose) {
             lease      = Some(scope.resources()
                                   .attach(empty {},
                                           Arc<rstd::dyn<lf::ManagedResource>>::make(
-                                              OwnedCloseFailure { &drops, &releases }))
+                                              OwnedCloseFailure { drops.clone(), releases }))
                                   .unwrap());
             EXPECT_EQ((co_await engine.close()).total_errors, usize(1));
             EXPECT_TRUE(scope.take_close_errors().is_empty());
             EXPECT_TRUE(engine.take_close_errors().is_empty());
         }
-        EXPECT_EQ(drops, 0);
+        EXPECT_EQ(*drops->lock().unwrap(), 0);
         lease       = None();
         auto errors = engine.take_close_errors();
         EXPECT_EQ(errors.len(), usize(1));
@@ -433,7 +460,7 @@ TEST(TransferCore, LeaseFailureCanTransferAfterScopeAndParentClose) {
         EXPECT_TRUE(engine.take_close_errors().is_empty());
         EXPECT_EQ((co_await engine.close()).total_errors, usize(1));
         errors.clear();
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_EQ(releases, 1);
         co_return empty {};
     };
@@ -442,13 +469,14 @@ TEST(TransferCore, LeaseFailureCanTransferAfterScopeAndParentClose) {
 
 TEST(TransferCore, IntoScopeTransfersFutureCleanupFailure) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto run = [&]() -> coro<empty> {
         auto engine = lf::Engine::make(runtime.handle()).unwrap();
         auto lease  = engine.resources()
                           .attach(usize(7),
                                   Arc<rstd::dyn<lf::ManagedResource>>::make(
-                                      OwnedCloseFailure { &drops, &releases }))
+                                      OwnedCloseFailure { drops.clone(), releases }))
                           .unwrap();
         EXPECT_EQ(rstd::move(lease).into_scope(), usize(7));
         EXPECT_EQ((co_await engine.close()).total_errors, usize(1));
@@ -456,7 +484,7 @@ TEST(TransferCore, IntoScopeTransfersFutureCleanupFailure) {
         EXPECT_EQ(errors.len(), usize(1));
         EXPECT_TRUE(engine.take_close_errors().is_empty());
         errors.clear();
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_EQ(releases, 1);
         co_return empty {};
     };
@@ -465,13 +493,14 @@ TEST(TransferCore, IntoScopeTransfersFutureCleanupFailure) {
 
 TEST(TransferCore, ReleaseWaitCannotConsumeFailureAfterIntoScope) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto run = [&]() -> coro<empty> {
         auto engine      = lf::Engine::make(runtime.handle()).unwrap();
         auto lease       = engine.resources()
                                .attach(empty {},
                                        Arc<rstd::dyn<lf::ManagedResource>>::make(
-                                           OwnedCloseFailure { &drops, &releases }))
+                                           OwnedCloseFailure { drops.clone(), releases }))
                                .unwrap();
         auto waiting     = lease.release().into_future();
         auto interrupted = co_await rstd::async::select(
@@ -485,7 +514,7 @@ TEST(TransferCore, ReleaseWaitCannotConsumeFailureAfterIntoScope) {
         EXPECT_EQ(rstd::format("{}", errors[usize()]), "connect cause 52"_str);
         EXPECT_TRUE(engine.take_close_errors().is_empty());
         errors.clear();
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_EQ(releases, 1);
         co_return empty {};
     };
@@ -521,28 +550,28 @@ TEST(TransferCore, CleanupTransferPreservesAllErrorsWithoutRecountingAncestors) 
 
 TEST(TransferCore, NestedScopesTransferAllErrorsBeyondDiagnosticLimit) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {};
-    auto run = [&]() -> coro<empty> {
+    auto drops   = DropCount::make(0);
+    auto run     = [&]() -> coro<empty> {
         auto                      engine = lf::Engine::make(runtime.handle()).unwrap();
         Option<lf::TransferScope> inner;
         {
             auto outer = engine.scope().unwrap();
             inner      = Some(outer.handle().scope().unwrap());
             for (int i = 0; i < 20; ++i)
-                (void)inner->resources().spawn(FailingTask { &drops }).unwrap();
+                (void)inner->resources().spawn(FailingTask { drops.clone() }).unwrap();
             auto report = co_await engine.close();
             EXPECT_EQ(report.total_errors, usize(20));
             EXPECT_EQ(report.errors.len(), usize(16));
             EXPECT_TRUE(outer.take_close_errors().is_empty());
             EXPECT_TRUE(engine.take_close_errors().is_empty());
         }
-        EXPECT_EQ(drops, 0);
+        EXPECT_EQ(*drops->lock().unwrap(), 0);
         inner       = None();
         auto errors = engine.take_close_errors();
         EXPECT_EQ(errors.len(), usize(20));
         EXPECT_TRUE(engine.take_close_errors().is_empty());
         errors.clear();
-        EXPECT_EQ(drops, 20);
+        EXPECT_EQ(*drops->lock().unwrap(), 20);
         EXPECT_EQ((co_await engine.close()).total_errors, usize(20));
         co_return empty {};
     };
@@ -556,7 +585,7 @@ struct MultipleCleanupFailures : OwnedCloseFailure {
             auto lease = context.resources()
                              .attach(empty {},
                                      Arc<rstd::dyn<lf::ManagedResource>>::make(
-                                         OwnedCloseFailure { drops, releases }))
+                                         OwnedCloseFailure { drops.clone(), releases }))
                              .unwrap();
             (void)rstd::move(lease).into_scope();
         }
@@ -566,12 +595,13 @@ struct MultipleCleanupFailures : OwnedCloseFailure {
 
 TEST(TransferCore, TransferRetainsEveryCleanupErrorWithoutParentDuplication) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {}, releases {};
+    auto drops   = DropCount::make(0);
+    int  releases {};
     auto run = [&]() -> coro<empty> {
         auto engine   = lf::Engine::make(runtime.handle()).unwrap();
         auto transfer = engine
                             .submit(lf::PreparedOperation<empty>::make(MultipleCleanupFailures {
-                                OwnedCloseFailure { &drops, &releases } }))
+                                OwnedCloseFailure { drops.clone(), releases } }))
                             .unwrap();
         EXPECT_TRUE((co_await transfer.output()).is_ok());
         auto report = co_await transfer.control().wait();
@@ -582,7 +612,7 @@ TEST(TransferCore, TransferRetainsEveryCleanupErrorWithoutParentDuplication) {
         EXPECT_EQ(errors.len(), usize(4));
         EXPECT_TRUE(transfer.take_cleanup_errors().is_empty());
         errors.clear();
-        EXPECT_EQ(drops, 4);
+        EXPECT_EQ(*drops->lock().unwrap(), 4);
         EXPECT_EQ(releases, 4);
         EXPECT_EQ((co_await transfer.control().wait())->cleanup.total_errors, usize(4));
         co_return empty {};
@@ -592,13 +622,14 @@ TEST(TransferCore, TransferRetainsEveryCleanupErrorWithoutParentDuplication) {
 
 TEST(TransferCore, DiagnosticReportDoesNotRetainOutputError) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {};
-    auto task = [&]() -> coro<empty> {
-        auto engine = lf::Engine::make(runtime.handle()).unwrap();
-        auto transfer =
-            engine.submit(lf::PreparedOperation<empty>::make(DiagnosticFailure { &drops, false }))
-                .unwrap();
-        auto report = co_await transfer.control().wait();
+    auto drops   = DropCount::make(0);
+    auto task    = [&]() -> coro<empty> {
+        auto engine   = lf::Engine::make(runtime.handle()).unwrap();
+        auto transfer = engine
+                            .submit(lf::PreparedOperation<empty>::make(
+                                DiagnosticFailure { drops.clone(), false }))
+                            .unwrap();
+        auto report   = co_await transfer.control().wait();
         EXPECT_TRUE(transfer.take_error().is_none());
         auto result = co_await transfer.output();
         EXPECT_TRUE(result.is_err());
@@ -613,7 +644,7 @@ TEST(TransferCore, DiagnosticReportDoesNotRetainOutputError) {
         EXPECT_TRUE(
             rstd::error::downcast_ref<OwnedConnectCause>(native->get_ref().unwrap()).is_some());
         result = Err(lf::Error::Closed());
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_EQ(diagnostic.message.as_str(), "connect cause 73"_str);
         EXPECT_TRUE((co_await transfer.output()).unwrap_err().is_OutputTaken());
         EXPECT_TRUE(transfer.take_error().is_none());
@@ -622,18 +653,19 @@ TEST(TransferCore, DiagnosticReportDoesNotRetainOutputError) {
         co_return empty {};
     };
     runtime.block_on(task());
-    EXPECT_EQ(drops, 1);
+    EXPECT_EQ(*drops->lock().unwrap(), 1);
 }
 
 TEST(TransferCore, PublishedOutputKeepsLateErrorForTransferOwner) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {};
-    auto task = [&]() -> coro<empty> {
-        auto engine = lf::Engine::make(runtime.handle()).unwrap();
-        auto transfer =
-            engine.submit(lf::PreparedOperation<empty>::make(DiagnosticFailure { &drops, true }))
-                .unwrap();
-        auto report = co_await transfer.control().wait();
+    auto drops   = DropCount::make(0);
+    auto task    = [&]() -> coro<empty> {
+        auto engine   = lf::Engine::make(runtime.handle()).unwrap();
+        auto transfer = engine
+                            .submit(lf::PreparedOperation<empty>::make(
+                                DiagnosticFailure { drops.clone(), true }))
+                            .unwrap();
+        auto report   = co_await transfer.control().wait();
         EXPECT_TRUE(transfer.take_error().is_none());
         EXPECT_TRUE((co_await transfer.output()).is_ok());
         auto original = transfer.take_error();
@@ -641,7 +673,7 @@ TEST(TransferCore, PublishedOutputKeepsLateErrorForTransferOwner) {
         EXPECT_EQ(rstd::format("{}", *original), "connect cause 73"_str);
         EXPECT_TRUE(transfer.take_error().is_none());
         original = None();
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         EXPECT_EQ(report->logical.result.as_ref().unwrap_err().message.as_str(),
                   "connect cause 73"_str);
         EXPECT_TRUE((co_await engine.close()).is_err());
@@ -953,6 +985,46 @@ TEST(TransferCore, PreparedCloseRetainsReleaseFutureAndRejectsResubmission) {
     };
     runtime.block_on(run());
 }
+TEST(TransferCore, ExpiredDeadlineSkipsDriverAndReleasesOnce) {
+    auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto engine  = lf::Engine::make(runtime.handle()).unwrap();
+    auto stats   = Stats::make(Counts {});
+    lf::TransferOptions options;
+    options.deadline = Some(rstd::time::Instant::now());
+    auto transfer =
+        engine.submit(lf::PreparedOperation<String>::make(Command { stats.clone() }), options)
+            .unwrap();
+    auto report = runtime.block_on(transfer.control().wait());
+    EXPECT_EQ(report->logical.remote, lf::RemoteOutcome::NotDispatched);
+    ASSERT_TRUE(report->stop_requested.is_some());
+    EXPECT_EQ(*report->stop_requested, lf::StopReason::Deadline);
+    EXPECT_TRUE(runtime.block_on(transfer.output()).unwrap_err().is_Timeout());
+    EXPECT_EQ(stats->lock().unwrap()->runs, usize());
+    EXPECT_EQ(stats->lock().unwrap()->closed, usize(1));
+    EXPECT_TRUE(runtime.block_on(engine.close()).is_ok());
+}
+
+TEST(TransferCore, SuccessfulDriverRequiresPublishedOutput) {
+    struct Silent {
+        auto run(lf::TransferContext, lf::OutputSender<empty>) const
+            -> coro<lf::ProtocolCompletion> {
+            co_return lf::ProtocolCompletion { Ok(empty {}), lf::RemoteOutcome::Confirmed };
+        }
+        void request_stop(lf::StopReason) const {}
+        auto release(lf::ReleaseContext) const -> coro<lf::Result<empty>> {
+            co_return Ok(empty {});
+        }
+    };
+    auto runtime  = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
+    auto engine   = lf::Engine::make(runtime.handle()).unwrap();
+    auto transfer = engine.submit(lf::PreparedOperation<empty>::make(Silent {})).unwrap();
+    auto report   = runtime.block_on(transfer.control().wait());
+    EXPECT_TRUE(report->logical.result.is_err());
+    EXPECT_FALSE(transfer.control().snapshot().output_ready);
+    EXPECT_TRUE(runtime.block_on(transfer.output()).unwrap_err().is_Contract());
+    EXPECT_TRUE(runtime.block_on(engine.close()).is_ok());
+}
+
 TEST(TransferCore, QueuedCancellationSkipsDriverInvocation) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
     auto engine  = lf::Engine::make(runtime.handle()).unwrap();
@@ -1155,8 +1227,8 @@ TEST(TransferCore, ByteQueueObservationDoesNotConsumeOrCancelTheReader) {
 
 TEST(TransferCore, ByteQueueFailureBelongsToReader) {
     auto runtime = rstd::async::RuntimeBuilder::current_thread().enable_all().build().unwrap();
-    int  drops {};
-    auto task = [&]() -> coro<empty> {
+    auto drops   = DropCount::make(0);
+    auto task    = [&]() -> coro<empty> {
         auto engine = lf::Engine::make(runtime.handle()).unwrap();
         auto queue  = (co_await lf::ByteQueue::make(engine.resources(), usize(8))).unwrap();
         {
@@ -1173,7 +1245,7 @@ TEST(TransferCore, ByteQueueFailureBelongsToReader) {
         EXPECT_TRUE((co_await queue.wait_readable()).is_ok());
         EXPECT_TRUE((co_await queue.wait_writable()).unwrap_err().is_Closed());
         EXPECT_TRUE(queue.try_send({}).unwrap_err().is_Closed());
-        EXPECT_EQ(drops, 0);
+        EXPECT_EQ(*drops->lock().unwrap(), 0);
         auto result = co_await queue.next();
         EXPECT_TRUE(result.is_err());
         auto source =
@@ -1187,11 +1259,11 @@ TEST(TransferCore, ByteQueueFailureBelongsToReader) {
         queue.finish();
         EXPECT_TRUE(queue.try_next().unwrap_err().is_Closed());
         result = Err(lf::Error::Closed());
-        EXPECT_EQ(drops, 1);
+        EXPECT_EQ(*drops->lock().unwrap(), 1);
         queue.release();
         EXPECT_TRUE((co_await engine.close()).is_ok());
         co_return empty {};
     };
     runtime.block_on(task());
-    EXPECT_EQ(drops, 1);
+    EXPECT_EQ(*drops->lock().unwrap(), 1);
 }

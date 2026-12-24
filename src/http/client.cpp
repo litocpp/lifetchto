@@ -203,7 +203,9 @@ struct LogicalState {
           policy(rstd::move(policy)),
           report(rstd::move(report)) {}
 };
-auto equal_fields(const lihttpto::Headers& a, const lihttpto::Headers& b, ref<str> name) -> bool {
+auto equal_fields(const lihttpto::Headers& a,
+                  const lihttpto::Headers& b,
+                  ref<str>                 name) noexcept(! rstd::panic_::can_unwind) -> bool {
     auto left = a.get_all(name), right = b.get_all(name);
     if (left.len() != right.len()) return false;
     for (usize i; i < left.len(); ++i)
@@ -222,14 +224,15 @@ auto cache_key(const PreparedExchange& prepared,
                  ? persistent_scope.clone()
                  : None<String>() };
 }
-auto cache_target(const CacheKey& key) -> CacheTarget {
+auto cache_target(const CacheKey& key) noexcept(! rstd::panic_::can_unwind) -> CacheTarget {
     return {
         key.target.clone(), key.partition.clone(), key.scope.clone(), key.persistent_scope.clone()
     };
 }
 auto caching_request(const lihttpto::RequestParts& parts,
                      const UploadMetadata&         upload,
-                     const lihttpto::CacheControl& fields) -> bool {
+                     const lihttpto::CacheControl& fields) noexcept(! rstd::panic_::can_unwind)
+    -> bool {
     return (parts.method.as_ref() == "GET"_str || parts.method.as_ref() == "HEAD"_str) &&
            upload.length == Some(u64()) && ! fields.no_store && ! fields.invalid &&
            ! parts.headers.contains("authorization"_str) &&
@@ -239,11 +242,13 @@ auto caching_request(const lihttpto::RequestParts& parts,
            ! parts.headers.contains("if-none-match"_str) &&
            ! parts.headers.contains("if-modified-since"_str);
 }
-auto permits_heuristic(u16 status) -> bool {
+auto permits_heuristic(u16 status) noexcept(! rstd::panic_::can_unwind) -> bool {
     return status == u16(200) || status == u16(203) || status == u16(204) || status == u16(301) ||
            status == u16(308);
 }
-auto storable_status(u16 status, const lihttpto::CachePolicy& policy) -> bool {
+auto storable_status(u16                          status,
+                     const lihttpto::CachePolicy& policy) noexcept(! rstd::panic_::can_unwind)
+    -> bool {
     if (permits_heuristic(status) || status == u16(404) || status == u16(405) ||
         status == u16(410) || status == u16(414) || status == u16(501))
         return true;
@@ -251,11 +256,24 @@ auto storable_status(u16 status, const lihttpto::CachePolicy& policy) -> bool {
     return policy.fields.control.max_age.is_some() || policy.fields.expires.is_some() ||
            policy.fields.control.public_response || policy.fields.control.private_response;
 }
-auto newer_response(const lihttpto::CachePolicy& left, const lihttpto::CachePolicy& right) -> bool {
+auto newer_response(const lihttpto::CachePolicy& left,
+                    const lihttpto::CachePolicy& right) noexcept(! rstd::panic_::can_unwind)
+    -> bool {
     auto left_date  = left.fields.date.is_some() ? *left.fields.date : left.date_anchor;
     auto right_date = right.fields.date.is_some() ? *right.fields.date : right.date_anchor;
     return left_date == right_date ? left.response_time > right.response_time
                                    : left_date > right_date;
+}
+auto conditional_request(const lihttpto::RequestParts& request, const lihttpto::CacheFields& fields)
+    -> Option<lihttpto::RequestParts> {
+    auto date = fields.last_modified.is_some() ? lihttpto::format_http_date(*fields.last_modified)
+                                               : None<String>();
+    if (fields.etag.is_none() && date.is_none()) return None();
+    auto conditional = request.clone();
+    if (fields.etag.is_some())
+        conditional.headers.set("If-None-Match"_str, fields.etag->as_str()).unwrap();
+    if (date.is_some()) conditional.headers.set("If-Modified-Since"_str, date->as_str()).unwrap();
+    return Some(rstd::move(conditional));
 }
 auto matching_validation(const CacheMetadata& metadata, const lihttpto::Headers& update) -> bool {
     const auto& fields = metadata.policy.fields;
@@ -294,7 +312,7 @@ auto variant_key(const lihttpto::CacheFields& fields, const lihttpto::Headers& r
 void record_attempt(const Arc<LogicalState>&      state,
                     const lihttpto::RequestParts& parts,
                     Option<u16>                   status,
-                    const Arc<TransferReport>&    report) {
+                    const Arc<TransferReport>&    report) noexcept(! rstd::panic_::can_unwind) {
     auto f = state->report->fields.lock().unwrap();
     ++f->facts.attempts;
     if (f->facts.history.len() < usize(64))
@@ -355,13 +373,15 @@ auto retry_delay(const RetryPolicy& policy, usize retries, Option<ref<lihttpto::
     }
     return Ok(wait);
 }
-auto method_allowed(const RetryPolicy& policy, const lihttpto::Method& method) -> bool {
+auto method_allowed(const RetryPolicy&      policy,
+                    const lihttpto::Method& method) noexcept(! rstd::panic_::can_unwind) -> bool {
     if (policy.business_idempotent) return true;
     for (const auto& text : policy.methods)
         if (text.as_str() == method.as_ref()) return true;
     return false;
 }
-auto status_allowed(const RetryPolicy& policy, u16 status) -> bool {
+auto status_allowed(const RetryPolicy& policy, u16 status) noexcept(! rstd::panic_::can_unwind)
+    -> bool {
     for (auto value : policy.statuses)
         if (value == status) return true;
     return false;
@@ -597,7 +617,7 @@ struct CachedHop {
 auto freshness_deadline(const lihttpto::CachePolicy&  policy,
                         i64                           now,
                         const lihttpto::CacheControl& request,
-                        bool                          heuristic) -> Option<i64> {
+                        bool heuristic) noexcept(! rstd::panic_::can_unwind) -> Option<i64> {
     if (! policy.fresh(now, request, heuristic)) return None();
     auto limit = policy.lifetime(heuristic);
     if (request.max_age) limit = rstd::cmp::min(limit, *request.max_age);
@@ -883,10 +903,11 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                 ! (*state->options.cache_admission)
                                       ->admit({ request.parts, metadata.head, metadata.policy }))
                                 continue;
-                            if (metadata.policy.matches_request([&](ref<str> name) {
-                                    return equal_fields(
-                                        request.parts.headers, metadata.request.headers, name);
-                                }) &&
+                            if (metadata.policy.matches_request(
+                                    [&](ref<str> name) noexcept(! rstd::panic_::can_unwind) {
+                                        return equal_fields(
+                                            request.parts.headers, metadata.request.headers, name);
+                                    }) &&
                                 (! cached ||
                                  newer_response(metadata.policy, cached->metadata().policy)))
                                 cached = Some(entry.clone());
@@ -924,23 +945,11 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
             if (only_cached)
                 co_return co_await only_if_cached_miss(state, context.clone(), rstd::move(output));
             if (cached.is_some()) {
-                replacing        = Some(cached->clone());
-                auto fields      = cached->metadata().policy.fields.clone();
-                auto conditional = request.parts.clone();
-                bool validate {};
-                if (fields.etag.is_some()) {
-                    conditional.headers.set("If-None-Match"_str, fields.etag->as_str()).unwrap();
-                    validate = true;
-                }
-                if (fields.last_modified.is_some()) {
-                    auto date = lihttpto::format_http_date(*fields.last_modified);
-                    if (date.is_some()) {
-                        conditional.headers.set("If-Modified-Since"_str, date->as_str()).unwrap();
-                        validate = true;
-                    }
-                }
-                if (validate) {
-                    auto updated = backend->prepare(rstd::move(conditional),
+                replacing = Some(cached->clone());
+                auto conditional =
+                    conditional_request(request.parts, cached->metadata().policy.fields);
+                if (conditional.is_some()) {
+                    auto updated = backend->prepare(rstd::move(conditional).unwrap(),
                                                     request.body.metadata(),
                                                     prepared.target().clone(),
                                                     prepared.cache_directive());
@@ -1054,7 +1063,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 co_return ProtocolCompletion { Err(attempt.take_error().unwrap()),
                                                report->logical.remote };
             Option<ResponseBody> body;
-            if (matching_validation(cached->metadata(), message.head.headers)) {
+            const auto&          snapshot = cached->metadata();
+            if (matching_validation(snapshot, message.head.headers)) {
                 auto opened = co_await cached->open(context.clone());
                 if (opened.is_ok())
                     body = Some(rstd::move(opened).unwrap());
@@ -1075,16 +1085,13 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 prepared_hop  = None();
                 continue;
             }
-            auto metadata = cached->metadata().clone();
+            auto metadata = snapshot.clone();
             metadata.head.headers.remove("age"_str);
             metadata.head.headers =
                 lihttpto::merge_not_modified(metadata.head.headers, message.head.headers);
             const auto received = cache_now();
-            metadata.policy =
-                lihttpto::CachePolicy::make(metadata.head.headers,
-                                            requested,
-                                            received,
-                                            Some(i64(cached->metadata().policy.date_anchor)));
+            metadata.policy     = lihttpto::CachePolicy::make(
+                metadata.head.headers, requested, received, Some(i64(metadata.policy.date_anchor)));
             metadata.request = request.parts.clone();
             metadata.variant = variant_key(metadata.policy.fields, metadata.request.headers);
             auto       head  = metadata.head.clone();
@@ -1123,15 +1130,17 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                           admitted ? Some(cached->clone()) : None<CacheEntry>() });
             continue;
         }
-        auto redirect =
-            plan_redirect(state->policy, request, message.head, visited.as_slice(), redirects);
-        if (redirect.is_err()) {
-            message.body.cancel();
-            (void)co_await attempt_control.close();
-            co_return ProtocolCompletion { Err(rstd::move(redirect).unwrap_err()), remote };
-        }
-        if (redirect->is_none() && state->policy.retry.is_some() &&
-            ! context.cancellation().is_canceled()) {
+        struct ResponsePlan {
+            Option<Redirect> redirect;
+            Option<Duration> retry_after;
+        };
+        auto plan = [&]() -> Result<ResponsePlan> {
+            auto redirect =
+                plan_redirect(state->policy, request, message.head, visited.as_slice(), redirects);
+            if (redirect.is_err()) return Err(rstd::move(redirect).unwrap_err());
+            if (redirect->is_some() || state->policy.retry.is_none() ||
+                context.cancellation().is_canceled())
+                return Ok(ResponsePlan { rstd::move(redirect).unwrap(), {} });
             auto decision = decide_retry(*state->policy.retry,
                                          request.parts,
                                          None<ref<Error>>(),
@@ -1139,30 +1148,30 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                                          remote,
                                          retries,
                                          status_retries);
-            if (decision.is_err()) {
-                message.body.cancel();
-                (void)co_await attempt_control.close();
-                co_return ProtocolCompletion { Err(rstd::move(decision).unwrap_err()), remote };
-            }
-            if (decision->retry) {
-                if (! request.body.replayable()) {
-                    message.body.cancel();
-                    (void)co_await attempt_control.close();
-                    co_return ProtocolCompletion { Err(Error::ReplayUnavailable()), remote };
-                }
-                (void)co_await drain_response(rstd::move(message.body),
-                                              client->config.drain_limit,
-                                              client->config.drain_timeout,
-                                              context.clone());
-                auto report = co_await attempt_control.wait();
-                record_attempt(state, request.parts, Some(status), report);
-                ++retries;
-                ++status_retries;
-                auto wait = co_await context.delay(decision->delay);
-                if (wait.is_err())
-                    co_return ProtocolCompletion { Err(rstd::move(wait).unwrap_err()), remote };
-                continue;
-            }
+            if (decision.is_err()) return Err(rstd::move(decision).unwrap_err());
+            if (decision->retry && ! request.body.replayable())
+                return Err(Error::ReplayUnavailable());
+            return Ok(ResponsePlan { None(),
+                                     decision->retry ? Some(decision->delay) : None<Duration>() });
+        }();
+        if (plan.is_err()) {
+            message.body.cancel();
+            (void)co_await attempt_control.close();
+            co_return ProtocolCompletion { Err(rstd::move(plan).unwrap_err()), remote };
+        }
+        if (plan->retry_after.is_some()) {
+            (void)co_await drain_response(rstd::move(message.body),
+                                          client->config.drain_limit,
+                                          client->config.drain_timeout,
+                                          context.clone());
+            auto report = co_await attempt_control.wait();
+            record_attempt(state, request.parts, Some(status), report);
+            ++retries;
+            ++status_retries;
+            auto wait = co_await context.delay(*plan->retry_after);
+            if (wait.is_err())
+                co_return ProtocolCompletion { Err(rstd::move(wait).unwrap_err()), remote };
+            continue;
         }
         Option<Arc<TapState>> cache_tap;
         const auto            received = cache_now();
@@ -1173,8 +1182,8 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
              (*state->options.cache_admission)
                  ->admit({ request.parts, message.head, origin_policy, &message.head })) &&
             (state->options.cache_after_redirect ||
-             (redirects == usize() && ! redirect->is_some()));
-        if (admitted && ! redirect->is_some())
+             (redirects == usize() && plan->redirect.is_none()));
+        if (admitted && plan->redirect.is_none())
             message.cache.fresh_until =
                 freshness_deadline(origin_policy,
                                    received,
@@ -1252,7 +1261,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 }
             }
         }
-        if (redirect->is_some()) {
+        if (plan->redirect.is_some()) {
             auto drained = co_await drain_response(rstd::move(message.body),
                                                    client->config.drain_limit,
                                                    client->config.drain_timeout,
@@ -1263,7 +1272,7 @@ auto LogicalDriver::run(TransferContext context, OutputSender<ResponseMessage> o
                 (*cache_tap)->fields.lock().unwrap()->store_failed &&
                 client->config.store_failure == StoreFailure::Fail)
                 co_return ProtocolCompletion { Err(rstd::move(drained).unwrap_err()), remote };
-            co_await follow_redirect(rstd::move(**redirect));
+            co_await follow_redirect(rstd::move(*plan->redirect));
             continue;
         }
         auto completion = co_await publish_response(
@@ -1534,7 +1543,7 @@ auto ExecutionPolicy::clone() const -> ExecutionPolicy {
              cache };
 }
 
-auto AttemptReport::clone() const -> AttemptReport {
+auto AttemptReport::clone() const noexcept(! rstd::panic_::can_unwind) -> AttemptReport {
     return { target.clone(),
              status,
              remote,

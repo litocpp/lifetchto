@@ -41,20 +41,28 @@ class ProxyEndpoint {
               password(rstd::move(password)) {}
     };
     Arc<State> state_;
-    explicit ProxyEndpoint(Arc<State> state): state_(rstd::move(state)) {}
+    explicit ProxyEndpoint(Arc<State> state) noexcept: state_(rstd::move(state)) {}
     static auto credentials(ref<str> value) -> Vec<u8>;
 
 public:
     static auto make(lihttpto::Url url) -> Result<ProxyEndpoint>;
-    auto        clone() const -> ProxyEndpoint { return ProxyEndpoint(state_.clone()); }
-    auto        url() const -> const lihttpto::Url& { return state_->url; }
-    auto        type() const -> ProxyType { return state_->type; }
-    auto        port() const -> u16 { return state_->port; }
-    auto        host_name() const -> String { return String::make(*state_->url.host_name()); }
-    auto        username() const -> Option<slice<u8>> {
+    auto        clone() const noexcept(noexcept(state_.clone())) -> ProxyEndpoint {
+        return ProxyEndpoint(state_.clone());
+    }
+    auto url() const noexcept(! rstd::panic_::can_unwind) -> const lihttpto::Url& {
+        return state_->url;
+    }
+    auto type() const noexcept(! rstd::panic_::can_unwind) -> ProxyType { return state_->type; }
+    auto port() const noexcept(! rstd::panic_::can_unwind) -> u16 { return state_->port; }
+    auto host_name() const noexcept(! rstd::panic_::can_unwind) -> String {
+        return String::make(*state_->url.host_name());
+    }
+    auto username() const noexcept(! rstd::panic_::can_unwind) -> Option<slice<u8>> {
         return state_->username.is_some() ? Some(state_->username->as_slice()) : None<slice<u8>>();
     }
-    auto password() const -> slice<u8> { return state_->password.as_slice(); }
+    auto password() const noexcept(! rstd::panic_::can_unwind) -> slice<u8> {
+        return state_->password.as_slice();
+    }
     auto authorization() const -> Option<String>;
 };
 struct ProxyEnvironment {
@@ -80,7 +88,7 @@ class ProxyOptions {
         Vec<Bypass>           bypass;
     };
     Arc<State> state_ { Arc<State>::make() };
-    explicit ProxyOptions(Arc<State> state): state_(rstd::move(state)) {}
+    explicit ProxyOptions(Arc<State> state) noexcept: state_(rstd::move(state)) {}
 
 public:
     ProxyOptions() = default;
@@ -88,12 +96,14 @@ public:
     static auto explicit_proxy(lihttpto::Url url) -> Result<ProxyOptions>;
     static auto system() -> Result<ProxyOptions>;
     static auto system(ProxyEnvironment environment) -> Result<ProxyOptions>;
-    auto        clone() const -> ProxyOptions { return ProxyOptions(state_.clone()); }
-    auto        mode() const -> ProxyMode { return state_->mode; }
-    auto        enabled() const -> bool {
+    auto        clone() const noexcept(noexcept(state_.clone())) -> ProxyOptions {
+        return ProxyOptions(state_.clone());
+    }
+    auto mode() const noexcept(! rstd::panic_::can_unwind) -> ProxyMode { return state_->mode; }
+    auto enabled() const noexcept(! rstd::panic_::can_unwind) -> bool {
         return state_->http.is_some() || state_->https.is_some() || state_->all.is_some();
     }
-    auto explicit_endpoint() const -> Option<ProxyEndpoint> {
+    auto explicit_endpoint() const noexcept(! rstd::panic_::can_unwind) -> Option<ProxyEndpoint> {
         return state_->mode == ProxyMode::Explicit ? Some(state_->all->clone())
                                                    : None<ProxyEndpoint>();
     }

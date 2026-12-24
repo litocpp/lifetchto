@@ -42,8 +42,10 @@ export class BodyControl {
     Arc<ResponseReadState> state_;
 
 public:
-    explicit BodyControl(Arc<ResponseReadState> state): state_(rstd::move(state)) {}
-    auto clone() const -> BodyControl { return BodyControl(state_.clone()); }
+    explicit BodyControl(Arc<ResponseReadState> state) noexcept: state_(rstd::move(state)) {}
+    auto clone() const noexcept(noexcept(state_.clone())) -> BodyControl {
+        return BodyControl(state_.clone());
+    }
     void cancel(StopReason reason = StopReason::Canceled) const { cancel_response(state_, reason); }
     auto wait() const -> coro<Result<empty>>;
     auto failure() const -> Option<FailureReport>;
@@ -100,7 +102,9 @@ public:
     ~ResponseBody() { abandon(); }
     auto next() const -> coro<Result<Option<Bytes>>>;
     auto trailers() const -> Result<Option<lihttpto::Headers>>;
-    auto completion() const -> BodyControl { return BodyControl(state_.clone()); }
+    auto completion() const noexcept(noexcept(state_.clone())) -> BodyControl {
+        return BodyControl(state_.clone());
+    }
     void cancel() const {
         if (state_) cancel_response(state_);
     }
